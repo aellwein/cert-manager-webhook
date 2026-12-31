@@ -1,0 +1,85 @@
+# Pebble, an ACME server for tests.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pebble
+  namespace: acme-test
+spec:
+  selector:
+    matchLabels: {app: pebble}
+  template:
+    metadata:
+      labels: {app: pebble}
+    spec:
+      containers:
+        - name: pebble
+          image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+          args: ["-config", "test/config/pebble-config.json", "-dnsserver", "challtestsrv.acme-test.svc:53"]
+          env:
+            - {name: PEBBLE_VA_NOSLEEP, value: "1"}
+          readinessProbe:
+            tcpSocket: {port: 14000}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pebble
+  namespace: acme-test
+spec:
+  selector: {app: pebble}
+  ports:
+    - {port: 14000}
+---
+# cert-manager asks for the SOA record of the zone, which challtestsrv does not implement. This
+# DNS server answers that and forwards the rest.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zone
+  namespace: acme-test
+data:
+  Corefile: |
+    .:53 {
+      template IN SOA example.com {
+        match "^example\.com\.$"
+        answer "example.com. 60 IN SOA ns.example.com. admin.example.com. 1 60 60 60 60"
+        fallthrough
+      }
+      template IN SOA example.com {
+        authority "example.com. 60 IN SOA ns.example.com. admin.example.com. 1 60 60 60 60"
+      }
+      forward . CHALLTESTSRV
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zone
+  namespace: acme-test
+spec:
+  selector:
+    matchLabels: {app: zone}
+  template:
+    metadata:
+      labels: {app: zone}
+    spec:
+      containers:
+        - name: coredns
+          image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+          args: ["-conf", "/etc/coredns/Corefile"]
+          volumeMounts:
+            - {name: config, mountPath: /etc/coredns}
+      volumes:
+        - name: config
+          configMap: {name: zone}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zone
+  namespace: acme-test
+spec:
+  selector: {app: zone}
+  ports:
+    - {name: dns, port: 53, protocol: UDP}
+    - {name: dns-tcp, port: 53, protocol: TCP}

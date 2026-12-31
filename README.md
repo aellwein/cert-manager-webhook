@@ -3,7 +3,8 @@
 A Rust library for [cert-manager](https://cert-manager.io) ACME DNS01 webhook solvers. It is the aggregated API
 server that the Go package `pkg/acme/webhook` of cert-manager provides.
 
-**Status:** prototype. It is tested with cert-manager's client against a fake Kubernetes API, not yet in a cluster.
+**Status:** prototype. It is tested with cert-manager's client, and end to end in a kind cluster with a test solver.
+No solver for a real DNS provider exists yet.
 
 ## Use
 
@@ -47,7 +48,6 @@ resources of the API group.
 
 ## Known gaps
 
-- No end-to-end test in a cluster yet.
 - Access reviews are not cached, where the Go library caches them for 10 seconds.
 - There is no metrics endpoint and no limit on the number of connections.
 - The CA of the front proxy is polled every 30 seconds, not watched. Open connections keep what they began with.
@@ -64,6 +64,10 @@ cargo test
 
 The Go test in `conformance/` starts the example webhook with a fake Kubernetes API and calls it with the
 client that cert-manager uses, so it needs Go and Cargo.
+
+`e2e/run.sh` creates a kind cluster with cert-manager and Pebble, installs the unchanged Helm charts of the
+deSEC and netcup webhooks with the image of [examples/challtestsrv.rs](examples/challtestsrv.rs), and waits
+for certificates. It needs Docker, kind, kubectl, Helm and git, and leaves your kubeconfig alone.
 
 The library alone leaves the Kubernetes version open, as `k8s-openapi` asks of libraries. To build or
 document only it, name one: `K8S_OPENAPI_ENABLED_VERSION=1.35 cargo doc --no-deps`.

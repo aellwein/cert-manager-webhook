@@ -1,0 +1,35 @@
+# The DNS server that the test writes its records to. It comes first, for the zone server
+# forwards to the address of its service.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: acme-test
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: challtestsrv
+  namespace: acme-test
+spec:
+  selector:
+    matchLabels: {app: challtestsrv}
+  template:
+    metadata:
+      labels: {app: challtestsrv}
+    spec:
+      containers:
+        - name: challtestsrv
+          image: ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c
+          args: ["-defaultIPv6", "", "-doh", "", "-http01", "", "-https01", "", "-tlsalpn01", ""]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: challtestsrv
+  namespace: acme-test
+spec:
+  selector: {app: challtestsrv}
+  ports:
+    - {name: dns, port: 53, targetPort: 8053, protocol: UDP}
+    - {name: dns-tcp, port: 53, targetPort: 8053, protocol: TCP}
+    - {name: management, port: 8055}
