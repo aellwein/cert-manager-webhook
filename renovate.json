@@ -2,5 +2,40 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "kubernetes": {
+    "managerFilePatterns": [
+      "/^e2e/.+\\.yaml$/"
+    ]
+  },
+  "customManagers": [
+    {
+      "description": "The cert-manager of the end-to-end test",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^e2e/run\\.sh$/"
+      ],
+      "matchStrings": [
+        "\\ncert_manager=(?<currentValue>v\\S+)"
+      ],
+      "datasourceTemplate": "go",
+      "depNameTemplate": "github.com/cert-manager/cert-manager"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "The conformance and the end-to-end test take the same cert-manager",
+      "matchPackageNames": [
+        "github.com/cert-manager/cert-manager"
+      ],
+      "groupName": "cert-manager"
+    },
+    {
+      "matchPackageNames": [
+        "ghcr.io/letsencrypt/pebble",
+        "ghcr.io/letsencrypt/pebble-challtestsrv"
+      ],
+      "groupName": "pebble"
+    }
   ]
 }
