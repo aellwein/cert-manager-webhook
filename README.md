@@ -1,5 +1,6 @@
 # cert-manager-webhook
 
+[![Crates.io](https://img.shields.io/crates/v/cert-manager-webhook.svg)](https://crates.io/crates/cert-manager-webhook)
 [![CI](https://github.com/aellwein/cert-manager-webhook/actions/workflows/ci.yaml/badge.svg)](https://github.com/aellwein/cert-manager-webhook/actions/workflows/ci.yaml)
 [![codecov](https://codecov.io/gh/aellwein/cert-manager-webhook/graph/badge.svg?token=vdt3gaODgI)](https://codecov.io/gh/aellwein/cert-manager-webhook)
 [![License](https://img.shields.io/github/license/aellwein/cert-manager-webhook.svg)](https://github.com/aellwein/cert-manager-webhook/blob/main/LICENSE)
@@ -29,6 +30,10 @@ stay.
 | [Server](docs/server.md)       | What the server does, its limits and the permissions        |
 | [Metrics](docs/metrics.md)     | What `/metrics` has, and how to read it                     |
 | [Roadmap](docs/roadmap.md)     | What is done, what is missing and the supported platforms   |
+
+## Changes
+
+See the [changelog](CHANGELOG.md).
 
 ## Contributing
 

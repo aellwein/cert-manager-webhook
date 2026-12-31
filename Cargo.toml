@@ -5,7 +5,14 @@ edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
 description = "Library for cert-manager ACME DNS01 webhook solvers"
-publish = false
+repository = "https://github.com/aellwein/cert-manager-webhook"
+keywords = ["cert-manager", "kubernetes", "acme", "dns01", "webhook"]
+categories = ["authentication", "network-programming", "web-programming::http-server"]
+include = ["/src", "/examples", "/tests", "/docs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+
+# docs.rs builds the library on its own, which needs a version of the Kubernetes API.
+[package.metadata.docs.rs]
+features = ["k8s-openapi/latest"]
 
 [dependencies]
 futures-util = { version = "0.3.31", default-features = false, features = ["std"] }
