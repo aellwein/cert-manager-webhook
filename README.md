@@ -1,5 +1,7 @@
 # cert-manager-webhook
 
+[![codecov](https://codecov.io/gh/aellwein/cert-manager-webhook/graph/badge.svg?token=vdt3gaODgI)](https://codecov.io/gh/aellwein/cert-manager-webhook)
+
 A Rust library for [cert-manager](https://cert-manager.io) ACME DNS01 webhook solvers. It is the aggregated API
 server that the Go package `pkg/acme/webhook` of cert-manager provides.
 
