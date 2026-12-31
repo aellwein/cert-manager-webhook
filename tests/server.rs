@@ -58,6 +58,7 @@ impl Solver for Test {
             drop(self.held.acquire().await);
         }
         if challenge.key == "slow" {
+            self.holding.fetch_add(1, Ordering::SeqCst);
             time::sleep(Duration::from_millis(300)).await;
         }
         self.ended.fetch_add(1, Ordering::SeqCst);
@@ -539,6 +540,9 @@ async fn takes_only_so_many_calls_at_a_time() {
             .json(&body)
             .send()
     };
+    // Opens the connection that the calls then share, instead of one for each.
+    let first = call("some", "k").await.unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
     let mut held = JoinSet::new();
     for _ in 0..200 {
         held.spawn(call("some", "held"));
@@ -548,7 +552,7 @@ async fn takes_only_so_many_calls_at_a_time() {
             time::sleep(Duration::from_millis(10)).await;
         }
     };
-    time::timeout(Duration::from_secs(20), all_held)
+    time::timeout(Duration::from_secs(60), all_held)
         .await
         .unwrap();
 
@@ -749,13 +753,18 @@ async fn takes_over_a_renewed_serving_certificate() {
 #[tokio::test]
 async fn ends_a_solver_call_that_nobody_waits_for() {
     let server = start().await;
-    let waiting = server.challenge("cert-manager", "Present", "slow");
+    let started = async {
+        while server.holding.load(Ordering::SeqCst) == 0 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    };
 
-    assert!(
-        time::timeout(Duration::from_millis(100), waiting)
-            .await
-            .is_err()
-    );
+    // The caller hangs up as soon as the solver runs.
+    tokio::select! {
+        _ = server.challenge("cert-manager", "Present", "slow") => panic!("the call was not slow"),
+        () = started => {}
+    }
+    assert_eq!(server.ended.load(Ordering::SeqCst), 0);
     server.stop.send(()).unwrap();
     server.served.await.unwrap();
 

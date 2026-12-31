@@ -27,6 +27,9 @@ client that cert-manager uses, so it needs Go and Cargo.
 deSEC and netcup webhooks with the image of [examples/challtestsrv.rs](examples/challtestsrv.rs), and waits
 for certificates. It needs Docker, kind, kubectl, Helm and git, and leaves your kubeconfig alone.
 
+CI also runs the tests on every [supported platform](docs/roadmap.md) and builds an image of the example
+webhook with [platforms/Dockerfile](platforms/Dockerfile).
+
 The library alone leaves the Kubernetes version open, as `k8s-openapi` asks of libraries. To build or
 document only it, name one: `K8S_OPENAPI_ENABLED_VERSION=1.35 cargo doc --no-deps`.
 
@@ -75,7 +78,8 @@ The conformance and end-to-end tests are not part of the report.
 2. Make the change, with tests and documentation where needed.
 3. Open a pull request against `main` and describe what changed and why. If it has more than one commit, list
    them.
-4. All checks must pass before it is merged: `check` (format, clippy, tests), `conformance` and `e2e`.
+4. All checks must pass before it is merged: `check` (format, clippy, tests), `conformance`,
+   `e2e` and `platform`.
 
 ## Licensing
 
