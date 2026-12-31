@@ -72,6 +72,10 @@ for certificates. It needs Docker, kind, kubectl, Helm and git, and leaves your 
 The library alone leaves the Kubernetes version open, as `k8s-openapi` asks of libraries. To build or
 document only it, name one: `K8S_OPENAPI_ENABLED_VERSION=1.35 cargo doc --no-deps`.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## License
 
 [Apache-2.0](LICENSE), as cert-manager.
