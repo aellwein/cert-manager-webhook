@@ -9,12 +9,17 @@ use std::{
     sync::Arc, time::Duration,
 };
 
+use futures_util::StreamExt;
 use hyper::service::service_fn;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder,
 };
-use kube::Client;
+use k8s_openapi::api::core::v1::ConfigMap;
+use kube::{
+    Api, Client,
+    runtime::{WatchStreamExt, watcher},
+};
 use thiserror::Error;
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -33,15 +38,15 @@ use crate::{
     review::Reviews,
     serving::Serving,
     solver::{BoxError, Erased, Solver},
-    tls::{Settings, Source, TlsError},
+    tls::{self, Settings, Source, TlsError},
 };
 
-/// How often it is looked whether the certificates have changed.
+/// How often it is looked whether the files of the serving certificate have changed.
 const RELOAD: Duration = Duration::from_secs(30);
 /// How long a client may take for the TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
-/// How long an idle connection may take to close.
-const CLOSING: Duration = Duration::from_secs(10);
+/// How long a connection that is told to close may take.
+const CLOSING: Duration = Duration::from_secs(90);
 /// How long requests and solvers may go on once the server is to stop.
 const DRAIN: Duration = Duration::from_secs(20);
 
@@ -161,7 +166,8 @@ impl Webhook {
         Ok(self)
     }
 
-    /// How often it is looked whether the certificates have changed, every 30 seconds by default.
+    /// How often it is looked whether the files of the serving certificate have changed, every 30
+    /// seconds by default. The CA of the front proxy is watched and does not wait for this.
     pub fn reload_every(mut self, interval: Duration) -> Self {
         self.reload = interval;
         self
@@ -228,7 +234,7 @@ impl Webhook {
                     Ok((stream, _)) => {
                         let connection = Connection {
                             shared: Arc::clone(&shared),
-                            settings: Arc::clone(&current.borrow()),
+                            current: current.clone(),
                             closing: closing.clone(),
                             http2,
                             streams,
@@ -261,36 +267,48 @@ impl Webhook {
     }
 }
 
-/// Keeps `settings` up to date.
+/// Keeps `settings` up to date: the files are read every so often, the `ConfigMap` is watched.
 async fn reload(
     serving: Serving,
     client: Client,
-    mut source: Source,
+    mut applied: Source,
     settings: watch::Sender<Arc<Settings>>,
     every: Duration,
 ) {
     let mut ticks = time::interval(every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let config_maps: Api<ConfigMap> = Api::namespaced(client, tls::NAMESPACE);
+    let only = watcher::Config::default().fields(&format!("metadata.name={}", tls::NAME));
+    let mut changes = pin!(watcher(config_maps, only).default_backoff());
+    let mut latest = applied.clone();
     loop {
-        ticks.tick().await;
-        let changed = async {
-            let loaded = Source::load(&serving, &client).await?;
-            if loaded == source {
-                return Ok(None);
+        tokio::select! {
+            _ = ticks.tick() => {
+                if let Err(error) = latest.reread(&serving).await {
+                    warn!(?error, "cannot read the certificate, keeping the last one");
+                }
             }
-            let built = loaded.settings(&serving)?;
-            Ok::<_, TlsError>(Some((loaded, built)))
-        };
-        match changed.await {
-            Ok(Some((loaded, built))) => {
-                source = loaded;
+            Some(change) = changes.next() => match change {
+                Ok(watcher::Event::Apply(found) | watcher::Event::InitApply(found)) => {
+                    latest.take(found);
+                }
+                // A deleted one leaves the last settings in place.
+                Ok(_) => {}
+                Err(error) => warn!(%error, "cannot watch the front proxy, trying again"),
+            },
+        }
+        if latest == applied {
+            continue;
+        }
+        match latest.settings(&serving) {
+            Ok(built) => {
+                applied = latest.clone();
                 settings.send_replace(built);
                 info!("took over changed certificates");
             }
-            Ok(None) => {}
             Err(error) => warn!(
                 ?error,
-                "cannot reload the certificates, keeping the last ones"
+                "cannot use the changed certificates, keeping the last ones"
             ),
         }
     }
@@ -299,7 +317,8 @@ async fn reload(
 /// What a connection is served with.
 struct Connection {
     shared: Arc<Shared>,
-    settings: Arc<Settings>,
+    /// The settings, of which the connection begins with the ones of now.
+    current: watch::Receiver<Arc<Settings>>,
     /// Cancelled once the server stops.
     closing: CancellationToken,
     http2: bool,
@@ -310,11 +329,12 @@ impl Connection {
     async fn serve(self, stream: TcpStream) {
         let Self {
             shared,
-            settings,
+            mut current,
             closing,
             http2,
             streams,
         } = self;
+        let settings = Arc::clone(&current.borrow_and_update());
         let acceptor = TlsAcceptor::from(Arc::clone(&settings.tls));
         let stream = match time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
             Ok(Ok(stream)) => stream,
@@ -334,6 +354,7 @@ impl Connection {
             .and_then(<[_]>::first)
             .map(|certificate| certificate.clone().into_owned());
         let (running, watched) = watch::channel(0);
+        let trusted = Arc::clone(&settings);
         let service = service_fn(move |request| {
             let (shared, settings, peer) =
                 (Arc::clone(&shared), Arc::clone(&settings), peer.clone());
@@ -366,6 +387,17 @@ impl Connection {
             () = closing.cancelled() => {
                 served.as_mut().graceful_shutdown();
                 served.await
+            }
+            // The certificate was verified as the front proxy was trusted then. As the Go library,
+            // do not go on with that once it has changed: the client has to show it again.
+            () = async {
+                drop(current.wait_for(|new| !new.same_front_proxy(&trusted)).await);
+            } => {
+                served.as_mut().graceful_shutdown();
+                match time::timeout(CLOSING, served).await {
+                    Ok(ended) => ended,
+                    Err(_) => return debug!("the connection does not close"),
+                }
             }
             () = limits::idle(watched, limits::IDLE) => {
                 served.as_mut().graceful_shutdown();

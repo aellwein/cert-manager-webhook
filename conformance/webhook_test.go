@@ -85,19 +85,35 @@ func issue(t *testing.T, name string, parent *authority) (*authority, []byte) {
 func kubernetes(t *testing.T, proxyCA []byte) *httptest.Server {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		configMap := map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name": "extension-apiserver-authentication", "resourceVersion": "1",
+			},
+			"data": map[string]string{
+				"requestheader-client-ca-file":       string(proxyCA),
+				"requestheader-allowed-names":        `["front-proxy-client"]`,
+				"requestheader-username-headers":     `["X-Remote-User"]`,
+				"requestheader-group-headers":        `["X-Remote-Group"]`,
+				"requestheader-extra-headers-prefix": `["X-Remote-Extra-"]`,
+			},
+		}
 		switch r.URL.Path {
 		case "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication":
+			_ = json.NewEncoder(w).Encode(configMap)
+		case "/api/v1/namespaces/kube-system/configmaps":
+			// A watch that sees no change stays open until the webhook hangs up.
+			if r.URL.Query().Get("watch") == "true" {
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"apiVersion": "v1",
-				"kind":       "ConfigMap",
-				"metadata":   map[string]any{"name": "extension-apiserver-authentication"},
-				"data": map[string]string{
-					"requestheader-client-ca-file":       string(proxyCA),
-					"requestheader-allowed-names":        `["front-proxy-client"]`,
-					"requestheader-username-headers":     `["X-Remote-User"]`,
-					"requestheader-group-headers":        `["X-Remote-Group"]`,
-					"requestheader-extra-headers-prefix": `["X-Remote-Extra-"]`,
-				},
+				"kind":       "ConfigMapList",
+				"metadata":   map[string]any{"resourceVersion": "1"},
+				"items":      []any{configMap},
 			})
 		case "/apis/authorization.k8s.io/v1/subjectaccessreviews":
 			w.WriteHeader(http.StatusCreated)

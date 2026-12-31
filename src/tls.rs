@@ -53,38 +53,75 @@ pub enum TlsError {
     Verifier(#[from] VerifierBuilderError),
 }
 
+/// The namespace and name of the `ConfigMap` that says who the front proxy is.
+pub(crate) const NAMESPACE: &str = "kube-system";
+pub(crate) const NAME: &str = "extension-apiserver-authentication";
+
 /// What the settings are made of, to notice a change.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Source {
     certificate: Vec<u8>,
     key: Vec<u8>,
-    front_proxy: BTreeMap<String, String>,
+    front_proxy: Arc<BTreeMap<String, String>>,
 }
 
 /// The settings that hold together, for one connection.
 pub(crate) struct Settings {
     pub(crate) tls: Arc<ServerConfig>,
     pub(crate) front_proxy: FrontProxy,
+    /// What `front_proxy` was read from.
+    proxy_data: Arc<BTreeMap<String, String>>,
+}
+
+impl Settings {
+    /// Whether the front proxy is trusted as in `other`.
+    pub(crate) fn same_front_proxy(&self, other: &Self) -> bool {
+        self.proxy_data == other.proxy_data
+    }
+}
+
+/// The part of the `ConfigMap` that is about the front proxy. The rest may change without effect.
+fn front_proxy_data(config_map: ConfigMap) -> Arc<BTreeMap<String, String>> {
+    let mut data = config_map.data.unwrap_or_default();
+    data.retain(|key, _| key.starts_with("requestheader-"));
+    Arc::new(data)
 }
 
 impl Source {
     pub(crate) async fn load(serving: &Serving, client: &Client) -> Result<Self, TlsError> {
+        let config_maps: Api<ConfigMap> = Api::namespaced(client.clone(), NAMESPACE);
+        let config_map = config_maps
+            .get(NAME)
+            .await
+            .map_err(|error| TlsError::ConfigMap(Box::new(error)))?;
+        let (certificate, key) = Self::files(serving).await?;
+        Ok(Self {
+            certificate,
+            key,
+            front_proxy: front_proxy_data(config_map),
+        })
+    }
+
+    /// The serving certificate and its key.
+    async fn files(serving: &Serving) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
         let read = async |path: &PathBuf| {
             fs::read(path).await.map_err(|source| TlsError::File {
                 path: path.clone(),
                 source,
             })
         };
-        let config_maps: Api<ConfigMap> = Api::namespaced(client.clone(), "kube-system");
-        let front_proxy = config_maps
-            .get("extension-apiserver-authentication")
-            .await
-            .map_err(|error| TlsError::ConfigMap(Box::new(error)))?;
-        Ok(Self {
-            certificate: read(&serving.certificate).await?,
-            key: read(&serving.key).await?,
-            front_proxy: front_proxy.data.unwrap_or_default(),
-        })
+        Ok((read(&serving.certificate).await?, read(&serving.key).await?))
+    }
+
+    /// Reads the files of the serving certificate again.
+    pub(crate) async fn reread(&mut self, serving: &Serving) -> Result<(), TlsError> {
+        (self.certificate, self.key) = Self::files(serving).await?;
+        Ok(())
+    }
+
+    /// Takes over what the `ConfigMap` says now.
+    pub(crate) fn take(&mut self, config_map: ConfigMap) {
+        self.front_proxy = front_proxy_data(config_map);
     }
 
     pub(crate) fn settings(&self, serving: &Serving) -> Result<Arc<Settings>, TlsError> {
@@ -116,6 +153,7 @@ impl Source {
         Ok(Arc::new(Settings {
             tls: Arc::new(tls),
             front_proxy,
+            proxy_data: Arc::clone(&self.front_proxy),
         }))
     }
 }
