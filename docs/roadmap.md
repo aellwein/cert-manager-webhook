@@ -23,7 +23,7 @@ Webhooks:
 
 Releases:
 
-- [ ] Publishing to crates.io, with approval
+- [x] Publishing to crates.io, with approval
 
 Supported platforms, Linux on:
 
