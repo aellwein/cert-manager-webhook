@@ -190,9 +190,13 @@ impl Webhook {
         serving: Serving,
         stop: impl Future<Output = ()>,
     ) -> Result<(), ServeError> {
+        if !serving.ignored.is_empty() {
+            warn!(flags = ?serving.ignored, "these arguments do nothing here");
+        }
+        let http2 = serving.http2;
         let shared = Arc::new(self.shared);
         let source = Source::load(&serving, &shared.client).await?;
-        let (settings, current) = watch::channel(source.settings()?);
+        let (settings, current) = watch::channel(source.settings(&serving)?);
         let reloading = reload(
             serving,
             shared.client.clone(),
@@ -209,7 +213,8 @@ impl Webhook {
                     Ok((stream, _)) => {
                         let settings = Arc::clone(&current.borrow());
                         let watcher = graceful.watcher();
-                        let connection = connection(Arc::clone(&shared), settings, stream, watcher);
+                        let connection =
+                            connection(Arc::clone(&shared), settings, stream, watcher, http2);
                         shared.tasks.spawn(connection);
                     }
                     // Such as too many open files, which may pass.
@@ -256,7 +261,7 @@ async fn reload(
             if loaded == source {
                 return Ok(None);
             }
-            let built = loaded.settings()?;
+            let built = loaded.settings(&serving)?;
             Ok::<_, TlsError>(Some((loaded, built)))
         };
         match changed.await {
@@ -279,6 +284,7 @@ async fn connection(
     settings: Arc<Settings>,
     stream: TcpStream,
     watcher: Watcher,
+    http2: bool,
 ) {
     let acceptor = TlsAcceptor::from(Arc::clone(&settings.tls));
     let stream = match time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
@@ -299,6 +305,9 @@ async fn connection(
     let mut server = Builder::new(TokioExecutor::new());
     server.http1().timer(TokioTimer::new());
     server.http2().timer(TokioTimer::new());
+    if !http2 {
+        server = server.http1_only();
+    }
     let served = watcher.watch(
         server
             .serve_connection(TokioIo::new(stream), service)

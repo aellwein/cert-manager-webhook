@@ -55,7 +55,7 @@ pub use self::{
     challenge::{Action, Challenge},
     secret::{Secret, SecretError, read_secret},
     server::{GroupName, GroupNameError, RegisterError, ServeError, Webhook},
-    serving::{Serving, ServingError},
+    serving::{LogFormat, Serving, ServingError, TlsVersion},
     solver::{BoxError, Solver},
     tls::TlsError,
 };
