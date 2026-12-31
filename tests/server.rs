@@ -309,6 +309,60 @@ async fn asks_whether_the_user_may() {
     );
 }
 
+/// How many access reviews the fake API server was asked for.
+async fn reviews(server: &Server) -> usize {
+    let requests = server.api.received_requests().await.unwrap();
+    requests.iter().filter(|r| r.url.path() == REVIEWS).count()
+}
+
+#[tokio::test]
+async fn remembers_what_a_review_said() {
+    let server = start().await;
+
+    for _ in 0..2 {
+        let (status, _) = server.challenge("cert-manager", "Present", "k").await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = server.challenge("stranger", "Present", "k").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // One for each user, and none of them was given the answer of the other.
+    assert_eq!(reviews(&server).await, 2);
+}
+
+#[tokio::test]
+async fn asks_again_if_nothing_is_remembered() {
+    let server = start_with(|serving| {
+        serving.allow_cache_ttl = Duration::ZERO;
+        serving.deny_cache_ttl = Duration::ZERO;
+    })
+    .await;
+
+    for user in ["cert-manager", "cert-manager", "stranger", "stranger"] {
+        server.challenge(user, "Present", "k").await;
+    }
+
+    assert_eq!(reviews(&server).await, 4);
+}
+
+#[tokio::test]
+async fn does_not_remember_a_review_that_failed() {
+    let server = start().await;
+    Mock::given(method("POST"))
+        .and(path(REVIEWS))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server.api)
+        .await;
+    let (status, _) = server.challenge("cert-manager", "Present", "k").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (status, body) = server.challenge("cert-manager", "Present", "k").await;
+
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
 #[tokio::test]
 async fn refuses_what_is_no_challenge() {
     let server = start().await;
