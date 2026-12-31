@@ -3,6 +3,10 @@
 This file lists what changes between releases. The versions follow [SemVer](https://semver.org/) for the
 public API of the crate, and for what a webhook built with it does with its arguments.
 
+## 0.1.0 - 2026-12-31
+
+The first stable release. The library is the same as in 0.1.0-pre.1, which lists what it can do.
+
 ## 0.1.0-pre.1 - 2026-12-31
 
 The first release.
