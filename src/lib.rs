@@ -44,6 +44,7 @@
 mod api;
 mod auth;
 mod challenge;
+mod review;
 mod secret;
 mod server;
 mod serving;

@@ -158,7 +158,7 @@ where
     }
 }
 
-/// Asks the API server whether `user` may do this.
+/// Asks the API server whether `user` may do this, unless it said so a moment ago.
 async fn authorize(
     shared: &Shared,
     user: User,
@@ -192,6 +192,29 @@ async fn authorize(
             });
         }
     }
+    // All that the answer depends on. The maps are ordered, so equal questions read the same.
+    let question = serde_json::to_string(&spec).map_err(|error| {
+        error!(%error, "cannot write the question of an access review");
+        Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot review the access",
+        )
+    })?;
+    let allowed = match shared.reviews.recall(&question) {
+        Some(allowed) => allowed,
+        None => {
+            let allowed = review(shared, spec).await?;
+            shared.reviews.remember(question, allowed);
+            allowed
+        }
+    };
+    allowed
+        .then_some(())
+        .ok_or_else(|| Refusal::new(StatusCode::FORBIDDEN, "Forbidden"))
+}
+
+/// Whether the API server allows what `spec` asks. A review that fails is no answer.
+async fn review(shared: &Shared, spec: SubjectAccessReviewSpec) -> Result<bool, Refusal> {
     let review = SubjectAccessReview {
         spec,
         ..SubjectAccessReview::default()
@@ -207,10 +230,9 @@ async fn authorize(
                 "cannot review the access",
             )
         })?;
-    match review.status {
-        Some(status) if status.allowed && status.denied != Some(true) => Ok(()),
-        _ => Err(Refusal::new(StatusCode::FORBIDDEN, "Forbidden")),
-    }
+    Ok(review
+        .status
+        .is_some_and(|status| status.allowed && status.denied != Some(true)))
 }
 
 fn group(shared: &Shared) -> APIGroup {

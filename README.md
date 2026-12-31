@@ -28,7 +28,9 @@ A webhook decides which version of the Kubernetes API it is built for: enable on
 | `--secure-port`, `--bind-address`                            | applied                       |
 | `--tls-min-version`, `--disable-http2-serving`               | applied, TLS 1.2 at least     |
 | `-v`, `--logging-format`                                     | handed to the application     |
-| audit tuning, cache lifetimes, profiling and the like        | ignored with a warning        |
+| `--authorization-webhook-cache-authorized-ttl`,              | applied, 10 seconds each by   |
+| `--authorization-webhook-cache-unauthorized-ttl`             | default                       |
+| audit tuning, other cache lifetimes, profiling and the like  | ignored with a warning        |
 | `--requestheader-*`, `--client-ca-file`, `--*kubeconfig`,    | refused at the start, because |
 | `--authorization-always-allow-paths`, `--tls-cipher-suites`, | ignoring them would change    |
 | `--tls-sni-cert-key`, audit policy and the like              | what the server does          |
@@ -40,7 +42,8 @@ The charts of the Go webhooks pass only flags of the first two rows.
 - TLS with the mounted certificate, which is read again when it changes.
 - Lets in only the front proxy of the API server, as `kube-system/extension-apiserver-authentication` says,
   which is also read again.
-- Asks the API server with a `SubjectAccessReview` whether the user may do this.
+- Asks the API server with a `SubjectAccessReview` whether the user may do this, and remembers the answer for
+  10 seconds, as the Go library does.
 - Discovery, the challenge requests and `/healthz`, `/livez`, `/readyz`.
 - Finishes a solver call also if the caller no longer waits.
 
@@ -52,10 +55,15 @@ resources of the API group.
 
 ## Known gaps
 
-- Access reviews are not cached, where the Go library caches them for 10 seconds.
-- There is no metrics endpoint and no limit on the number of connections.
-- The CA of the front proxy is polled every 30 seconds, not watched. Open connections keep what they began with.
-- The flags that are refused above are not implemented. Without a certificate, none is generated.
+Compared with the Go webhooks:
+
+- [x] Caching of access reviews
+- [ ] A metrics endpoint
+- [ ] A limit on the number of connections
+- [ ] Watching the CA of the front proxy, which is polled every 30 seconds. Open connections keep what they
+      began with.
+- [ ] The flags that are refused above
+- [ ] Generating a certificate if none is given
 
 ## Development
 

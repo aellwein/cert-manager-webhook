@@ -31,6 +31,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     api,
+    review::Reviews,
     serving::Serving,
     solver::{Erased, Solver},
     tls::{Settings, Source, TlsError},
@@ -107,6 +108,7 @@ pub(crate) struct Shared {
     pub(crate) group: GroupName,
     pub(crate) client: Client,
     pub(crate) solvers: BTreeMap<String, Arc<dyn Erased>>,
+    pub(crate) reviews: Reviews,
     /// The connections and solver calls that run.
     pub(crate) tasks: TaskTracker,
 }
@@ -127,6 +129,7 @@ impl Webhook {
                 group,
                 client,
                 solvers: BTreeMap::new(),
+                reviews: Reviews::default(),
                 tasks: TaskTracker::new(),
             },
             reload: RELOAD,
@@ -185,7 +188,7 @@ impl Webhook {
     /// Fails if the certificates or the settings of authentication cannot be read at the start.
     /// Later failures to read them are logged, and the last ones stay.
     pub async fn serve(
-        self,
+        mut self,
         listener: TcpListener,
         serving: Serving,
         stop: impl Future<Output = ()>,
@@ -194,6 +197,7 @@ impl Webhook {
             warn!(flags = ?serving.ignored, "these arguments do nothing here");
         }
         let http2 = serving.http2;
+        self.shared.reviews = Reviews::new(serving.allow_cache_ttl, serving.deny_cache_ttl);
         let shared = Arc::new(self.shared);
         let source = Source::load(&serving, &shared.client).await?;
         let (settings, current) = watch::channel(source.settings(&serving)?);

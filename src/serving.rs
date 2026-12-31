@@ -8,6 +8,7 @@ use std::{
     iter::Peekable,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
+    time::Duration,
 };
 
 use thiserror::Error;
@@ -64,6 +65,12 @@ pub struct Serving {
     pub min_tls_version: TlsVersion,
     /// Whether HTTP/2 is offered.
     pub http2: bool,
+    /// How long an access review that allows is remembered,
+    /// `--authorization-webhook-cache-authorized-ttl`. Zero asks every time.
+    pub allow_cache_ttl: Duration,
+    /// How long an access review that denies is remembered,
+    /// `--authorization-webhook-cache-unauthorized-ttl`. Zero asks every time.
+    pub deny_cache_ttl: Duration,
     /// `-v`, for the application to set up its log with.
     pub verbosity: u8,
     /// `--logging-format`, for the application to set up its log with.
@@ -74,6 +81,9 @@ pub struct Serving {
 
 const CERTIFICATE: &str = "--tls-cert-file";
 const KEY: &str = "--tls-private-key-file";
+
+/// How long the Go webhooks remember an access review.
+const REVIEW_TTL: Duration = Duration::from_secs(10);
 
 /// Flags of the Go webhooks that tune what this server does not have.
 const WITHOUT_EFFECT: &[&str] = &[
@@ -86,7 +96,6 @@ const WITHOUT_EFFECT: &[&str] = &[
     "--authentication-skip-lookup",
     "--authentication-token-webhook-cache-ttl",
     "--authentication-tolerate-lookup-failure",
-    "--authorization-webhook-cache-",
     "--cert-dir",
     "--contention-profiling",
     "--enable-priority-and-fairness",
@@ -162,6 +171,36 @@ fn flag(
     Ok((name, value))
 }
 
+/// A duration as Go writes it, such as `10s` or `1m30s`. Negative ones are not taken.
+fn duration(text: &str) -> Option<Duration> {
+    // Longer units come first where one ends another.
+    const UNITS: [(&str, f64); 8] = [
+        ("ns", 1e-9),
+        ("us", 1e-6),
+        ("µs", 1e-6),
+        ("μs", 1e-6),
+        ("ms", 1e-3),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3600.0),
+    ];
+    if text == "0" {
+        return Some(Duration::ZERO);
+    }
+    let mut rest = text;
+    let mut seconds = 0.0;
+    loop {
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let (number, after) = rest.split_at(end);
+        let (unit, size) = UNITS.iter().find(|(unit, _)| after.starts_with(unit))?;
+        seconds += number.parse::<f64>().ok()? * size;
+        rest = after.strip_prefix(unit)?;
+        if rest.is_empty() {
+            return Duration::try_from_secs_f64(seconds).ok();
+        }
+    }
+}
+
 /// All interfaces for an unspecified address, IPv4 and IPv6 where the system maps the one into
 /// the other, which Linux does by default.
 fn listen_on(address: IpAddr) -> IpAddr {
@@ -188,6 +227,8 @@ impl Serving {
             key: key.into(),
             min_tls_version: TlsVersion::default(),
             http2: true,
+            allow_cache_ttl: REVIEW_TTL,
+            deny_cache_ttl: REVIEW_TTL,
             verbosity: 0,
             log_format: LogFormat::default(),
             ignored: Vec::new(),
@@ -198,7 +239,8 @@ impl Serving {
     /// unchanged.
     ///
     /// `--tls-cert-file`, `--tls-private-key-file`, `--secure-port`, `--bind-address`,
-    /// `--tls-min-version`, `--disable-http2-serving`, `-v` and `--logging-format` take effect.
+    /// `--tls-min-version`, `--disable-http2-serving`, `-v`, `--logging-format` and the two
+    /// `--authorization-webhook-cache-*-ttl` take effect.
     /// Flags that tune what this server does not have are collected in
     /// [`ignored`](Self::ignored). A value follows `=` or is the next argument. A flag that is
     /// given twice counts the last time.
@@ -243,6 +285,12 @@ impl Serving {
                     };
                 }
                 "--disable-http2-serving" => serving.http2 = !switch()?,
+                "--authorization-webhook-cache-authorized-ttl" => {
+                    serving.allow_cache_ttl = duration(given()?).ok_or_else(wrong)?;
+                }
+                "--authorization-webhook-cache-unauthorized-ttl" => {
+                    serving.deny_cache_ttl = duration(given()?).ok_or_else(wrong)?;
+                }
                 "--v" => serving.verbosity = given()?.parse().map_err(|_| wrong())?,
                 "--logging-format" => {
                     serving.log_format = match given()? {
@@ -332,10 +380,32 @@ mod tests {
     }
 
     #[test]
+    fn reads_how_long_reviews_are_remembered() {
+        let defaults = with_chart(&[]).unwrap();
+        assert_eq!(defaults.allow_cache_ttl, Duration::from_secs(10));
+        assert_eq!(defaults.deny_cache_ttl, Duration::from_secs(10));
+
+        let serving = with_chart(&[
+            "--authorization-webhook-cache-authorized-ttl=1m30s",
+            "--authorization-webhook-cache-unauthorized-ttl",
+            "0",
+        ])
+        .unwrap();
+
+        assert_eq!(serving.allow_cache_ttl, Duration::from_secs(90));
+        assert_eq!(serving.deny_cache_ttl, Duration::ZERO);
+        assert_eq!(duration("1.5h"), Some(Duration::from_secs(5400)));
+        assert_eq!(duration("250ms"), Some(Duration::from_millis(250)));
+        for wrong in ["", "10", "s", "1d", "-1s", "1s2", "1..5s"] {
+            assert_eq!(duration(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
     fn ignores_what_only_tunes() {
         let serving = with_chart(&[
             "--audit-log-maxage=1",
-            "--authorization-webhook-cache-authorized-ttl=1m",
+            "--profiling",
             "--tls-min-version=VersionTLS10",
         ])
         .unwrap();
