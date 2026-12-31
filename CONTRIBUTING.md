@@ -11,13 +11,32 @@ tokens of a DNS provider, private keys and kubeconfigs before you post anything.
 For security problems, do not open a public issue. Follow [SECURITY.md](SECURITY.md) and report them privately
 instead.
 
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+(cd conformance && go test ./...)
+```
+
+The Go test in `conformance/` starts the example webhook with a fake Kubernetes API and calls it with the
+client that cert-manager uses, so it needs Go and Cargo.
+
+`e2e/run.sh` creates a kind cluster with cert-manager and Pebble, installs the unchanged Helm charts of the
+deSEC and netcup webhooks with the image of [examples/challtestsrv.rs](examples/challtestsrv.rs), and waits
+for certificates. It needs Docker, kind, kubectl, Helm and git, and leaves your kubeconfig alone.
+
+The library alone leaves the Kubernetes version open, as `k8s-openapi` asks of libraries. To build or
+document only it, name one: `K8S_OPENAPI_ENABLED_VERSION=1.35 cargo doc --no-deps`.
+
 ## Requirements for a change
 
 - **Format the code.** Run `cargo fmt` before you push.
 - **Keep clippy clean.** Run `cargo clippy --all-targets -- -D warnings` and fix every warning.
 - **Do not panic.** The server handles input from the network. Return an error instead of using `unwrap`, which
   the lints report outside of tests. `unsafe` code is forbidden.
-- **Keep the tests passing.** Run `cargo test`, and the [conformance and end-to-end tests](README.md#development)
+- **Keep the tests passing.** Run `cargo test`, and the [conformance and end-to-end tests](#development)
   when the change affects what the server does.
 - **Document the code.** Every public item needs a doc comment. Say why, not only what.
 - **Add tests for behavior changes.** The tests in [tests/server.rs](tests/server.rs) run the server over TLS
@@ -36,8 +55,8 @@ instead.
 - **Keep the scope small.** One pull request should contain one logical change.
 - **Describe the change.** Write commit messages as `scope: description`, for example
   `auth: cache access reviews`. Explain why in the body when the diff does not make it obvious.
-- **Update the docs.** If a change affects the arguments, the permissions or the public API, update the README
-  and the doc comments in the same pull request.
+- **Update the docs.** If a change affects the arguments, the permissions or the public API, update the README,
+  the pages in [docs](docs) and the doc comments in the same pull request.
 
 ## Coverage
 
