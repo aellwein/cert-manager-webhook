@@ -1,6 +1,8 @@
 # cert-manager-webhook
 
+[![CI](https://github.com/aellwein/cert-manager-webhook/actions/workflows/ci.yaml/badge.svg)](https://github.com/aellwein/cert-manager-webhook/actions/workflows/ci.yaml)
 [![codecov](https://codecov.io/gh/aellwein/cert-manager-webhook/graph/badge.svg?token=vdt3gaODgI)](https://codecov.io/gh/aellwein/cert-manager-webhook)
+[![License](https://img.shields.io/github/license/aellwein/cert-manager-webhook.svg)](https://github.com/aellwein/cert-manager-webhook/blob/main/LICENSE)
 
 A Rust library for [cert-manager](https://cert-manager.io) ACME DNS01 webhook solvers. It is the aggregated API
 server that the Go package `pkg/acme/webhook` of cert-manager provides.
