@@ -25,9 +25,9 @@ Supported platforms, Linux on:
 
 - [x] amd64
 - [x] arm64
-- [ ] arm/v7
-- [ ] ppc64le
-- [ ] riscv64
-- [ ] s390x
+- [x] arm/v7
+- [x] ppc64le
+- [x] riscv64
+- [x] s390x
 
 A platform is checked off once the tests have run on it.

@@ -75,3 +75,75 @@ jobs:
           go-version-file: conformance/go.mod
       - run: go install sigs.k8s.io/kind@v0.33.0
       - run: KIND="$(go env GOPATH)/bin/kind" e2e/run.sh
+
+  # Every platform that the Go webhooks are released for: the tests, and a container image of the
+  # example webhook. amd64 and arm64 run on a machine of their own kind, the others are
+  # cross-compiled and run in emulation.
+  platform:
+    name: platform (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner || 'ubuntu-26.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+          - arch: armv7
+            platform: linux/arm/v7
+            target: armv7-unknown-linux-musleabihf
+            cross: true
+          - arch: ppc64le
+            target: powerpc64le-unknown-linux-musl
+            cross: true
+          # These two use glibc, from the older Ubuntu, whose glibc is not newer than the one of the
+          # image. On riscv64 the musl that Rust ships does not align the stack of a new thread to 16
+          # bytes, which crashes AWS-LC in some binaries. Rust ships no musl library for s390x.
+          - arch: riscv64
+            runner: ubuntu-24.04
+            target: riscv64gc-unknown-linux-gnu
+            libc: glibc
+            cross: true
+          - arch: s390x
+            runner: ubuntu-24.04
+            target: s390x-unknown-linux-gnu
+            libc: glibc
+            cross: true
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform || format('linux/{0}', matrix.arch) }}
+      LIBC: ${{ matrix.libc || 'musl' }}
+      # The cryptography is built from C, which needs a compiler for musl on these two.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal -t "$TARGET" && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - if: ${{ !matrix.cross }}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - if: ${{ matrix.cross }}
+        uses: taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a # v1.46.1
+        with:
+          target: ${{ matrix.target }}
+      - run: cargo test --locked --target "$TARGET"
+      - run: cargo build --locked --release --example log --target "$TARGET"
+      # The image of the musl builds has no C library.
+      - if: ${{ !matrix.libc }}
+        run: file "target/$TARGET/release/examples/log" | grep -E 'statically linked|static-pie linked'
+      - name: Check that the image builds and starts
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/examples/log" dist/webhook
+          docker build --file platforms/Dockerfile --platform "$PLATFORM" --build-arg LIBC="$LIBC" \
+            --tag cert-manager-webhook:ci dist
+          # Without the name of its API group it says so and stops.
+          output=$(docker run --rm --platform "$PLATFORM" cert-manager-webhook:ci 2>&1) && exit 1
+          echo "$output" | grep 'NotPresent'
