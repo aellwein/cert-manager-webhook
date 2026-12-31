@@ -1,0 +1,325 @@
+// cert-manager-webhook, a library for cert-manager DNS01 webhook solvers
+// Copyright (c) 2026, Alexander Ellwein
+// SPDX-License-Identifier: Apache-2.0
+
+//! Accepts connections until told to stop.
+
+use std::{
+    collections::BTreeMap, convert::Infallible, future::Future, io, str::FromStr, sync::Arc,
+    time::Duration,
+};
+
+use hyper::service::service_fn;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+    server::{
+        conn::auto::Builder,
+        graceful::{GracefulShutdown, Watcher},
+    },
+};
+use kube::Client;
+use thiserror::Error;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+    time::{self, MissedTickBehavior},
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::task::TaskTracker;
+use tracing::{debug, info, warn};
+
+use crate::{
+    api,
+    serving::Serving,
+    solver::{Erased, Solver},
+    tls::{Settings, Source, TlsError},
+};
+
+/// How often it is looked whether the certificates have changed.
+const RELOAD: Duration = Duration::from_secs(30);
+/// How long a client may take for the TLS handshake.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How long requests and solvers may go on once the server is to stop.
+const DRAIN: Duration = Duration::from_secs(20);
+
+/// Why a text cannot name the API group of a webhook.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("{0:?} is no API group, such as `acme.example.com`")]
+pub struct GroupNameError(String);
+
+/// The API group of a webhook, the `groupName` of its issuers: a DNS subdomain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupName(String);
+
+impl GroupName {
+    /// The name itself.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for GroupName {
+    type Err = GroupNameError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let label = |label: &str| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        };
+        (name.len() <= 253 && name.split('.').all(label))
+            .then(|| Self(name.to_owned()))
+            .ok_or_else(|| GroupNameError(name.to_owned()))
+    }
+}
+
+/// Why a solver cannot be added.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegisterError {
+    /// The name cannot be part of a path.
+    #[error("{0:?} cannot name a solver")]
+    Name(String),
+    /// Another solver has it.
+    #[error("there are two solvers {0:?}")]
+    Twice(String),
+}
+
+/// Why the server does not run.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ServeError {
+    /// It cannot speak TLS.
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+    /// It cannot listen, or not be told to stop.
+    #[error("cannot serve")]
+    Io(#[from] io::Error),
+}
+
+/// What all requests share.
+pub(crate) struct Shared {
+    pub(crate) group: GroupName,
+    pub(crate) client: Client,
+    pub(crate) solvers: BTreeMap<String, Arc<dyn Erased>>,
+    /// The connections and solver calls that run.
+    pub(crate) tasks: TaskTracker,
+}
+
+/// The server of a webhook with its solvers.
+#[must_use]
+pub struct Webhook {
+    shared: Shared,
+    reload: Duration,
+}
+
+impl Webhook {
+    /// A webhook of the API group `group`. `client` reads the settings of authentication and
+    /// reviews the access of callers.
+    pub fn new(group: GroupName, client: Client) -> Self {
+        Self {
+            shared: Shared {
+                group,
+                client,
+                solvers: BTreeMap::new(),
+                tasks: TaskTracker::new(),
+            },
+            reload: RELOAD,
+        }
+    }
+
+    /// Adds a solver.
+    ///
+    /// # Errors
+    ///
+    /// Fails if its name cannot be used or is taken.
+    pub fn solver(mut self, solver: impl Solver) -> Result<Self, RegisterError> {
+        let name = solver.name().to_owned();
+        let usable = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if !usable {
+            return Err(RegisterError::Name(name));
+        }
+        if self.shared.solvers.contains_key(&name) {
+            return Err(RegisterError::Twice(name));
+        }
+        self.shared.solvers.insert(name, Arc::new(solver));
+        Ok(self)
+    }
+
+    /// How often it is looked whether the certificates have changed, every 30 seconds by default.
+    pub fn reload_every(mut self, interval: Duration) -> Self {
+        self.reload = interval;
+        self
+    }
+
+    /// Serves until the process gets `SIGTERM` or `SIGINT`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server cannot start.
+    pub async fn run(self, serving: Serving) -> Result<(), ServeError> {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let listener = TcpListener::bind(serving.address).await?;
+        let stop = async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        };
+        self.serve(listener, serving, stop).await
+    }
+
+    /// Serves on `listener` until `stop` completes. The address of `serving` is not used.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the certificates or the settings of authentication cannot be read at the start.
+    /// Later failures to read them are logged, and the last ones stay.
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        serving: Serving,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), ServeError> {
+        let shared = Arc::new(self.shared);
+        let source = Source::load(&serving, &shared.client).await?;
+        let (settings, current) = watch::channel(source.settings()?);
+        let reloading = reload(
+            serving,
+            shared.client.clone(),
+            source,
+            settings,
+            self.reload,
+        );
+        let graceful = GracefulShutdown::new();
+        info!(group = shared.group.as_str(), "serving");
+
+        let accepting = async {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let settings = Arc::clone(&current.borrow());
+                        let watcher = graceful.watcher();
+                        let connection = connection(Arc::clone(&shared), settings, stream, watcher);
+                        shared.tasks.spawn(connection);
+                    }
+                    // Such as too many open files, which may pass.
+                    Err(error) => {
+                        warn!(%error, "cannot accept a connection");
+                        time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = stop => {}
+            () = accepting => {}
+            () = reloading => {}
+        }
+
+        info!("stopping");
+        drop(listener);
+        shared.tasks.close();
+        let drained = async {
+            tokio::join!(graceful.shutdown(), shared.tasks.wait());
+        };
+        if time::timeout(DRAIN, drained).await.is_err() {
+            warn!("leaving what still runs");
+        }
+        Ok(())
+    }
+}
+
+/// Keeps `settings` up to date.
+async fn reload(
+    serving: Serving,
+    client: Client,
+    mut source: Source,
+    settings: watch::Sender<Arc<Settings>>,
+    every: Duration,
+) {
+    let mut ticks = time::interval(every);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let changed = async {
+            let loaded = Source::load(&serving, &client).await?;
+            if loaded == source {
+                return Ok(None);
+            }
+            let built = loaded.settings()?;
+            Ok::<_, TlsError>(Some((loaded, built)))
+        };
+        match changed.await {
+            Ok(Some((loaded, built))) => {
+                source = loaded;
+                settings.send_replace(built);
+                info!("took over changed certificates");
+            }
+            Ok(None) => {}
+            Err(error) => warn!(
+                ?error,
+                "cannot reload the certificates, keeping the last ones"
+            ),
+        }
+    }
+}
+
+async fn connection(
+    shared: Arc<Shared>,
+    settings: Arc<Settings>,
+    stream: TcpStream,
+    watcher: Watcher,
+) {
+    let acceptor = TlsAcceptor::from(Arc::clone(&settings.tls));
+    let stream = match time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return debug!(%error, "no TLS connection"),
+        Err(_) => return debug!("the TLS handshake took too long"),
+    };
+    let peer = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(<[_]>::first)
+        .map(|certificate| certificate.clone().into_owned());
+    let service = service_fn(move |request| {
+        let (shared, settings, peer) = (Arc::clone(&shared), Arc::clone(&settings), peer.clone());
+        async move { Ok::<_, Infallible>(api::handle(&shared, &settings, peer.as_ref(), request).await) }
+    });
+    let mut server = Builder::new(TokioExecutor::new());
+    server.http1().timer(TokioTimer::new());
+    server.http2().timer(TokioTimer::new());
+    let served = watcher.watch(
+        server
+            .serve_connection(TokioIo::new(stream), service)
+            .into_owned(),
+    );
+    if let Err(error) = served.await {
+        debug!(%error, "the connection failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_group_names() {
+        for name in ["acme.example.com", "a", "a-1.b"] {
+            assert!(name.parse::<GroupName>().is_ok(), "{name}");
+        }
+        for name in ["", "a..b", "-a", "a-", "A", "a/b", "a_b"] {
+            assert!(name.parse::<GroupName>().is_err(), "{name}");
+        }
+    }
+}
