@@ -23,9 +23,9 @@ cargo test
 The Go test in `conformance/` starts the example webhook with a fake Kubernetes API and calls it with the
 client that cert-manager uses, so it needs Go and Cargo.
 
-`e2e/run.sh` creates a kind cluster with cert-manager and Pebble, installs the unchanged Helm charts of the
-deSEC and netcup webhooks with the image of [examples/challtestsrv.rs](examples/challtestsrv.rs), and waits
-for certificates. It needs Docker, kind, kubectl, Helm and git, and leaves your kubeconfig alone.
+`e2e/run.sh` creates a kind cluster with cert-manager and Pebble, installs the unchanged Helm charts of
+existing Go webhooks with the image of [examples/challtestsrv.rs](examples/challtestsrv.rs), and waits for
+certificates. It needs Docker, kind, kubectl, Helm and git, and leaves your kubeconfig alone.
 
 CI also runs the tests on every [supported platform](docs/roadmap.md) and builds an image of the example
 webhook with [platforms/Dockerfile](platforms/Dockerfile).

@@ -15,11 +15,9 @@ Gaps compared with the Go webhooks:
 - [x] Generating a certificate if none is given
 - [ ] The [flags that are refused](arguments.md), low priority
 
-Webhooks:
+Migration:
 
-- [ ] The deSEC webhook ported to this library
-- [ ] The netcup webhook ported to this library
-- [ ] An upgrade of a running Go webhook with `helm upgrade`
+- [x] An upgrade of a running Go webhook with `helm upgrade`
 
 Releases:
 
