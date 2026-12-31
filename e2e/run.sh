@@ -88,7 +88,10 @@ spec:
     privateKeySecretRef:
       name: $name-account
     solvers:
-      - dns01:
+      # The record is there once the webhook has answered. Without this, cert-manager checks it
+      # and then waits 60 seconds for each challenge.
+      - waitInsteadOfSelfCheck: 0s
+        dns01:
           webhook:
             groupName: $group
             solverName: challtestsrv
