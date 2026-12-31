@@ -18,10 +18,20 @@ use tokio::time::Instant;
 const MOST: usize = 8192;
 const LONGEST: usize = 10_000;
 
+/// What a review said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Allowed,
+    /// Refused for good.
+    Denied,
+    /// Nothing allows it, which refuses as well.
+    NoOpinion,
+}
+
 /// What a review said, and until when that holds.
 #[derive(Clone, Copy)]
 struct Answer {
-    allowed: bool,
+    decision: Decision,
     until: Instant,
 }
 
@@ -45,16 +55,16 @@ impl Reviews {
     }
 
     /// What was answered to `question`, if that still holds.
-    pub(crate) fn recall(&self, question: &str) -> Option<bool> {
+    pub(crate) fn recall(&self, question: &str) -> Option<Decision> {
         let now = Instant::now();
         self.answers()
             .get(question)
             .filter(|answer| now < answer.until)
-            .map(|answer| answer.allowed)
+            .map(|answer| answer.decision)
     }
 
-    pub(crate) fn remember(&self, question: String, allowed: bool) {
-        let holds = if allowed {
+    pub(crate) fn remember(&self, question: String, decision: Decision) {
+        let holds = if decision == Decision::Allowed {
             self.allowed_for
         } else {
             self.denied_for
@@ -75,7 +85,7 @@ impl Reviews {
                 answers.clear();
             }
         }
-        answers.insert(question, Answer { allowed, until });
+        answers.insert(question, Answer { decision, until });
     }
 
     fn answers(&self) -> MutexGuard<'_, HashMap<String, Answer>> {
@@ -95,13 +105,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn forgets_each_answer_in_its_time() {
         let reviews = Reviews::new(SECOND * 10, SECOND);
-        reviews.remember("yes".to_owned(), true);
-        reviews.remember("no".to_owned(), false);
-        assert_eq!(reviews.recall("yes"), Some(true));
-        assert_eq!(reviews.recall("no"), Some(false));
+        reviews.remember("yes".to_owned(), Decision::Allowed);
+        reviews.remember("no".to_owned(), Decision::NoOpinion);
+        assert_eq!(reviews.recall("yes"), Some(Decision::Allowed));
+        assert_eq!(reviews.recall("no"), Some(Decision::NoOpinion));
 
         time::advance(SECOND).await;
-        assert_eq!(reviews.recall("yes"), Some(true));
+        assert_eq!(reviews.recall("yes"), Some(Decision::Allowed));
         assert_eq!(reviews.recall("no"), None);
 
         time::advance(SECOND * 9).await;
@@ -111,8 +121,8 @@ mod tests {
     #[tokio::test]
     async fn remembers_nothing_for_no_time() {
         let reviews = Reviews::new(Duration::ZERO, Duration::ZERO);
-        reviews.remember("yes".to_owned(), true);
-        reviews.remember("no".to_owned(), false);
+        reviews.remember("yes".to_owned(), Decision::Allowed);
+        reviews.remember("no".to_owned(), Decision::NoOpinion);
 
         assert_eq!(reviews.recall("yes"), None);
         assert_eq!(reviews.recall("no"), None);
@@ -121,13 +131,13 @@ mod tests {
     #[tokio::test]
     async fn stays_bounded() {
         let reviews = Reviews::new(SECOND, SECOND);
-        reviews.remember("x".repeat(LONGEST + 1), true);
+        reviews.remember("x".repeat(LONGEST + 1), Decision::Allowed);
         assert_eq!(reviews.answers().len(), 0);
 
         for question in 0..=MOST {
-            reviews.remember(question.to_string(), true);
+            reviews.remember(question.to_string(), Decision::Allowed);
         }
         assert!(reviews.answers().len() <= MOST);
-        assert_eq!(reviews.recall(&MOST.to_string()), Some(true));
+        assert_eq!(reviews.recall(&MOST.to_string()), Some(Decision::Allowed));
     }
 }

@@ -44,13 +44,25 @@ The charts of the Go webhooks pass only flags of the first two rows.
   which is also read again.
 - Asks the API server with a `SubjectAccessReview` whether the user may do this, and remembers the answer for
   10 seconds, as the Go library does.
-- Discovery, the challenge requests and `/healthz`, `/livez`, `/readyz`.
+- Discovery, the challenge requests, `/metrics` and `/healthz`, `/livez`, `/readyz`.
 - Finishes a solver call also if the caller no longer waits.
+
+## Metrics
+
+`/metrics` has the metrics of the Go webhooks, with the same names, labels and buckets, as far as they exist
+here: `apiserver_request_*`, `apiserver_response_sizes`, `apiserver_current_inflight_requests` (the requests
+that run now, not the peak of the last second), `apiserver_tls_handshake_errors_total`,
+`apiserver_client_certificate_expiration_seconds`, `apiserver_delegated_auth{n,z}_*`, `authentication_*`,
+`authorization_*`, `authenticated_user_requests` and, on Linux, `process_*`. Those of the Go runtime and of
+parts of the API server that this library does not have are missing.
+
+To read them, send the bearer token of a user that may `get` the non-resource URL `/metrics`. Tokens are
+accepted for this path only.
 
 ## Permissions
 
 The service account needs the role `extension-apiserver-authentication-reader` in `kube-system`, the cluster
-role `system:auth-delegator`, and `get` on the secrets that solvers read. cert-manager needs `create` on the
+role `system:auth-delegator` (access and token reviews), and `get` on the secrets that solvers read. cert-manager needs `create` on the
 resources of the API group.
 
 ## Known gaps
@@ -58,7 +70,7 @@ resources of the API group.
 Compared with the Go webhooks:
 
 - [x] Caching of access reviews
-- [ ] A metrics endpoint
+- [x] A metrics endpoint
 - [ ] A limit on the number of connections
 - [ ] Watching the CA of the front proxy, which is polled every 30 seconds. Open connections keep what they
       began with.
