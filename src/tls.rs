@@ -22,6 +22,7 @@ use tokio::fs;
 use crate::{
     auth::{AuthConfigError, FrontProxy},
     serving::{Serving, TlsVersion},
+    solver::BoxError,
 };
 
 /// Why the server cannot speak TLS.
@@ -36,6 +37,12 @@ pub enum TlsError {
         /// Why not.
         source: io::Error,
     },
+    /// Only one of the certificate and the key is there, where one is to be made.
+    #[error("{0} is there without the other of the certificate and its key")]
+    Alone(PathBuf),
+    /// A certificate cannot be made.
+    #[error("cannot make a self-signed certificate")]
+    Generate(#[source] BoxError),
     /// The certificate or the key is not PEM.
     #[error("the serving certificate or its key is not PEM")]
     Pem(#[source] rustls::pki_types::pem::Error),

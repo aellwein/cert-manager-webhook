@@ -36,6 +36,7 @@ use crate::{
     limits::{self, InFlight},
     metrics::Metrics,
     review::Reviews,
+    self_signed,
     serving::Serving,
     solver::{BoxError, Erased, Solver},
     tls::{self, Settings, Source, TlsError},
@@ -216,6 +217,9 @@ impl Webhook {
             solvers: self.solvers,
             tasks: TaskTracker::new(),
         });
+        if serving.self_signed {
+            self_signed::ensure(&serving).await?;
+        }
         let source = Source::load(&serving, &shared.client).await?;
         let (settings, current) = watch::channel(source.settings(&serving)?);
         let reloading = reload(
