@@ -363,6 +363,105 @@ async fn does_not_remember_a_review_that_failed() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
+const TOKEN_REVIEWS: &str = "/apis/authentication.k8s.io/v1/tokenreviews";
+
+/// Lets the fake API server know the token of `user`. Every other token is nobody's.
+async fn knows_the_token_of(server: &Server, token: &str, user: &str) {
+    let review = |status: Value| {
+        ResponseTemplate::new(201).set_body_json(json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "metadata": {},
+            "spec": {},
+            "status": status,
+        }))
+    };
+    Mock::given(path(TOKEN_REVIEWS))
+        .and(body_partial_json(json!({ "spec": { "token": token } })))
+        .respond_with(review(
+            json!({ "authenticated": true, "user": { "username": user } }),
+        ))
+        .with_priority(1)
+        .mount(&server.api)
+        .await;
+    Mock::given(path(TOKEN_REVIEWS))
+        .respond_with(review(json!({ "authenticated": false })))
+        .with_priority(5)
+        .mount(&server.api)
+        .await;
+}
+
+#[tokio::test]
+async fn tells_metrics_of_what_it_did() {
+    let server = start().await;
+    server.challenge("cert-manager", "Present", "k").await;
+    server.challenge("stranger", "Present", "k").await;
+
+    let answer = server
+        .proxy()
+        .get(format!("{}/metrics", server.url))
+        .header("X-Remote-User", "admin")
+        .header("X-Remote-Group", "system:masters")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), StatusCode::OK);
+    let text = answer.text().await.unwrap();
+    for line in [
+        r#"apiserver_request_total{code="201",component="apiserver",dry_run="",group="acme.example.com",resource="test",scope="resource",subresource="",verb="POST",version="v1alpha1"} 1"#,
+        r#"apiserver_request_body_size_bytes_count{group="acme.example.com",resource="test",verb="create"} 1"#,
+        r#"authentication_attempts{result="success"} 3"#,
+        r#"authenticated_user_requests{username="admin"} 1"#,
+        r#"authorization_attempts_total{result="allowed"} 2"#,
+        r#"authorization_attempts_total{result="no-opinion"} 1"#,
+        r#"apiserver_delegated_authz_request_total{code="201"} 2"#,
+        "apiserver_client_certificate_expiration_seconds_count 3",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line} in\n{text}");
+    }
+    assert!(!text.contains("cert-manager"), "{text}");
+    // Only Linux tells about the process.
+    assert_eq!(
+        text.contains("process_start_time_seconds "),
+        cfg!(target_os = "linux"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn lets_a_token_read_only_the_metrics() {
+    let server = start().await;
+    knows_the_token_of(&server, "not-a-real-token", "cert-manager").await;
+    knows_the_token_of(&server, "another-fake-token", "stranger").await;
+    let get = async |path: &str, token: Option<&str>| {
+        let mut request = server.client(None).get(format!("{}{path}", server.url));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        // A name in a header is not believed without the certificate of the front proxy.
+        let request = request.header("X-Remote-User", "cert-manager");
+        request.send().await.unwrap().status()
+    };
+
+    assert_eq!(
+        get("/metrics", Some("not-a-real-token")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get("/metrics", Some("another-fake-token")).await,
+        StatusCode::FORBIDDEN
+    );
+    for token in [Some("unknown"), None] {
+        assert_eq!(get("/metrics", token).await, StatusCode::UNAUTHORIZED);
+    }
+    let discovery = format!("/apis/{GROUP}/v1alpha1");
+    assert_eq!(
+        get(&discovery, Some("not-a-real-token")).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 #[tokio::test]
 async fn refuses_what_is_no_challenge() {
     let server = start().await;

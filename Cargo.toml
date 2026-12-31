@@ -14,6 +14,7 @@ hyper-util = { version = "0.1.23", features = ["server-auto", "server-graceful",
 k8s-openapi = "0.29.0"
 kube = { version = "5.3.0", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs"] }
 percent-encoding = "2.3.2"
+prometheus = { version = "0.14.0", default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
@@ -23,6 +24,10 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.45"
 x509-parser = "0.18.1"
+
+# The metrics of the process can only be read on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+prometheus = { version = "0.14.0", default-features = false, features = ["process"] }
 
 [dev-dependencies]
 rcgen = "0.14.12"

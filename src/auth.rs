@@ -6,7 +6,10 @@
 //! the front proxy and names the user it acts for in headers. How is written in the `ConfigMap`
 //! `kube-system/extension-apiserver-authentication`.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use hyper::HeaderMap;
 use percent_encoding::percent_decode_str;
@@ -146,6 +149,15 @@ impl FrontProxy {
                 .any(|name| self.allowed_names.iter().any(|allowed| allowed == name))
         })
     }
+}
+
+/// How many seconds `certificate` is still good for.
+pub(crate) fn lifetime_left(certificate: &CertificateDer<'_>) -> Option<f64> {
+    let (_, certificate) = X509Certificate::from_der(certificate).ok()?;
+    let end = certificate.validity().not_after.timestamp();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    // Both are far below where an `f64` gets inexact.
+    Some(end as f64 - now.as_secs_f64())
 }
 
 #[cfg(test)]

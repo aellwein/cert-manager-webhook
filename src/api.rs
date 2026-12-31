@@ -2,7 +2,7 @@
 // Copyright (c) 2026, Alexander Ellwein
 // SPDX-License-Identifier: Apache-2.0
 
-//! The HTTP API: discovery, the challenges and health.
+//! The HTTP API: discovery, the challenges, health and metrics.
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,8 +13,11 @@ use hyper::{
     header,
 };
 use k8s_openapi::{
-    api::authorization::v1::{
-        NonResourceAttributes, ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
+    api::{
+        authentication::v1::{TokenReview, TokenReviewSpec},
+        authorization::v1::{
+            NonResourceAttributes, ResourceAttributes, SubjectAccessReview, SubjectAccessReviewSpec,
+        },
     },
     apimachinery::pkg::apis::meta::v1::{
         APIGroup, APIResource, APIResourceList, GroupVersionForDiscovery, Status,
@@ -23,12 +26,14 @@ use k8s_openapi::{
 use kube::{Api, api::PostParams};
 use rustls::pki_types::CertificateDer;
 use serde::Serialize;
-use tokio::time;
+use tokio::time::{self, Instant};
 use tracing::{error, info, warn};
 
 use crate::{
-    auth::User,
+    auth::{self, User},
     challenge::{self, PAYLOAD_GROUP, PAYLOAD_KIND, VERSION},
+    metrics::{Delegated, Target},
+    review::Decision,
     server::Shared,
     solver::Erased,
     tls::Settings,
@@ -38,6 +43,8 @@ use crate::{
 const LARGEST_BODY: usize = 3 * 1024 * 1024;
 /// How long the caller is let wait, as of the Kubernetes API server.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// Where the metrics are.
+const METRICS: &str = "/metrics";
 /// The group that may do everything.
 const MASTERS: &str = "system:masters";
 
@@ -60,6 +67,7 @@ impl Refusal {
 enum Route<'a> {
     Group,
     Resources,
+    Metrics,
     Solver(&'a str, Arc<dyn Erased>),
 }
 
@@ -86,26 +94,43 @@ where
     B: Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    if request.method() == Method::GET
-        && matches!(request.uri().path(), "/healthz" | "/livez" | "/readyz")
-    {
-        return Response::new(Full::new(Bytes::from_static(b"ok")));
+    let started = Instant::now();
+    let path = request.uri().path();
+    if request.method() == Method::GET && matches!(path, "/healthz" | "/livez" | "/readyz") {
+        let response = Response::new(Full::new(Bytes::from_static(b"ok")));
+        shared.metrics.answered(
+            Target::Health(path),
+            response.status().as_u16(),
+            size(&response),
+            started.elapsed(),
+        );
+        return response;
     }
+    let _running = shared.metrics.inflight(request.method() == Method::POST);
     answer(shared, settings, peer, request)
         .await
-        .unwrap_or_else(|Refusal { code, message }| {
-            let status = Status {
-                status: Some("Failure".to_owned()),
-                code: Some(code.as_u16().into()),
-                message: Some(message),
-                ..Status::default()
-            };
-            json(code, &status)
-        })
+        .unwrap_or_else(refuse)
+}
+
+fn refuse(Refusal { code, message }: Refusal) -> Response<Full<Bytes>> {
+    let status = Status {
+        status: Some("Failure".to_owned()),
+        code: Some(code.as_u16().into()),
+        message: Some(message),
+        ..Status::default()
+    };
+    json(code, &status)
+}
+
+fn size(response: &Response<Full<Bytes>>) -> u64 {
+    response.body().size_hint().exact().unwrap_or_default()
 }
 
 fn route<'a>(shared: &Shared, path: &'a str) -> Result<Route<'a>, Refusal> {
     let not_found = || Refusal::new(StatusCode::NOT_FOUND, "there is nothing here");
+    if path == METRICS {
+        return Ok(Route::Metrics);
+    }
     let rest = path
         .strip_prefix("/apis/")
         .and_then(|path| path.strip_prefix(shared.group.as_str()))
@@ -134,15 +159,22 @@ where
     B: Body,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let started = Instant::now();
     // Before anything else, so that strangers learn nothing about what there is.
-    let user = peer
-        .and_then(|peer| settings.front_proxy.user(peer, request.headers()))
-        .ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "Unauthorized"))?;
+    let user = authenticate(shared, settings, peer, &request).await;
+    shared.metrics.authenticated(
+        match &user {
+            Ok(user) => Ok(user.as_ref().map(|user| user.name.as_str())),
+            Err(_) => Err(()),
+        },
+        started.elapsed(),
+    );
+    let user = user?.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "Unauthorized"))?;
     let path = request.uri().path().to_owned();
     let route = route(shared, &path)?;
     let expected = match route {
         Route::Solver(..) => Method::POST,
-        Route::Group | Route::Resources => Method::GET,
+        Route::Group | Route::Resources | Route::Metrics => Method::GET,
     };
     if request.method() != expected {
         return Err(Refusal::new(
@@ -154,8 +186,119 @@ where
     match route {
         Route::Group => Ok(json(StatusCode::OK, &group(shared))),
         Route::Resources => Ok(json(StatusCode::OK, &resources(shared))),
-        Route::Solver(name, solver) => solve(shared, name, solver, request.into_body()).await,
+        Route::Metrics => metrics(shared),
+        Route::Solver(name, solver) => {
+            let started = Instant::now();
+            let response = solve(shared, name, solver, request.into_body())
+                .await
+                .unwrap_or_else(refuse);
+            let target = Target::Solver {
+                group: shared.group.as_str(),
+                solver: name,
+            };
+            shared.metrics.answered(
+                target,
+                response.status().as_u16(),
+                size(&response),
+                started.elapsed(),
+            );
+            Ok(response)
+        }
     }
+}
+
+/// Who sent the request: the user that the front proxy names, or for the metrics, which the API
+/// server does not forward, the one of a bearer token.
+async fn authenticate<B>(
+    shared: &Shared,
+    settings: &Settings,
+    peer: Option<&CertificateDer<'_>>,
+    request: &Request<B>,
+) -> Result<Option<User>, Refusal> {
+    let proxied = peer.and_then(|peer| {
+        let user = settings.front_proxy.user(peer, request.headers())?;
+        Some((peer, user))
+    });
+    if let Some((peer, user)) = proxied {
+        if let Some(seconds) = auth::lifetime_left(peer) {
+            shared.metrics.certificate_expires_in(seconds);
+        }
+        return Ok(Some(user));
+    }
+    if request.uri().path() != METRICS {
+        return Ok(None);
+    }
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer") && !token.is_empty())
+        .map(|(_, token)| token.to_owned());
+    match token {
+        Some(token) => review_token(shared, token).await,
+        None => Ok(None),
+    }
+}
+
+/// Asks the API server whose `token` this is.
+async fn review_token(shared: &Shared, token: String) -> Result<Option<User>, Refusal> {
+    let review = TokenReview {
+        spec: TokenReviewSpec {
+            token,
+            ..TokenReviewSpec::default()
+        },
+        ..TokenReview::default()
+    };
+    let reviews: Api<TokenReview> = Api::all(shared.client.clone());
+    let started = Instant::now();
+    let review = reviews.create(&PostParams::default(), &review).await;
+    shared.metrics.reviewed(
+        Delegated::Authentication,
+        status_of(&review),
+        started.elapsed(),
+    );
+    let review = review.map_err(|error| {
+        warn!(%error, "cannot review the token");
+        Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "cannot review the token")
+    })?;
+    let user = review
+        .status
+        .filter(|status| status.authenticated == Some(true))
+        .and_then(|status| status.user);
+    Ok(user.and_then(|user| {
+        Some(User {
+            name: user.username.filter(|name| !name.is_empty())?,
+            uid: user.uid,
+            groups: user.groups.unwrap_or_default(),
+            extra: user.extra.unwrap_or_default(),
+        })
+    }))
+}
+
+/// The HTTP status of a review, where the API server answered.
+fn status_of<T>(review: &Result<T, kube::Error>) -> Option<u16> {
+    match review {
+        Ok(_) => Some(StatusCode::CREATED.as_u16()),
+        Err(kube::Error::Api(status)) => Some(status.code),
+        Err(_) => None,
+    }
+}
+
+fn metrics(shared: &Shared) -> Result<Response<Full<Bytes>>, Refusal> {
+    let text = shared.metrics.text().map_err(|error| {
+        error!(%error, "cannot write the metrics");
+        Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot write the metrics",
+        )
+    })?;
+    let mut response = Response::new(Full::new(Bytes::from(text)));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(response)
 }
 
 /// Asks the API server whether `user` may do this, unless it said so a moment ago.
@@ -165,7 +308,11 @@ async fn authorize(
     path: &str,
     route: &Route<'_>,
 ) -> Result<(), Refusal> {
+    let started = Instant::now();
     if user.groups.iter().any(|group| group == MASTERS) {
+        shared
+            .metrics
+            .authorized(Some(Decision::Allowed), started.elapsed());
         return Ok(());
     }
     let mut spec = SubjectAccessReviewSpec {
@@ -185,7 +332,7 @@ async fn authorize(
                 ..ResourceAttributes::default()
             });
         }
-        Route::Group | Route::Resources => {
+        Route::Group | Route::Resources | Route::Metrics => {
             spec.non_resource_attributes = Some(NonResourceAttributes {
                 path: Some(path.to_owned()),
                 verb: Some("get".to_owned()),
@@ -200,39 +347,49 @@ async fn authorize(
             "cannot review the access",
         )
     })?;
-    let allowed = match shared.reviews.recall(&question) {
-        Some(allowed) => allowed,
-        None => {
-            let allowed = review(shared, spec).await?;
-            shared.reviews.remember(question, allowed);
-            allowed
-        }
+    let decision = match shared.reviews.recall(&question) {
+        Some(decision) => Ok(decision),
+        None => review(shared, spec)
+            .await
+            .inspect(|&decision| shared.reviews.remember(question, decision)),
     };
-    allowed
-        .then_some(())
-        .ok_or_else(|| Refusal::new(StatusCode::FORBIDDEN, "Forbidden"))
+    shared
+        .metrics
+        .authorized(decision.as_ref().ok().copied(), started.elapsed());
+    match decision? {
+        Decision::Allowed => Ok(()),
+        Decision::Denied | Decision::NoOpinion => {
+            Err(Refusal::new(StatusCode::FORBIDDEN, "Forbidden"))
+        }
+    }
 }
 
-/// Whether the API server allows what `spec` asks. A review that fails is no answer.
-async fn review(shared: &Shared, spec: SubjectAccessReviewSpec) -> Result<bool, Refusal> {
+/// What the API server says to what `spec` asks. A review that fails is no answer.
+async fn review(shared: &Shared, spec: SubjectAccessReviewSpec) -> Result<Decision, Refusal> {
     let review = SubjectAccessReview {
         spec,
         ..SubjectAccessReview::default()
     };
     let reviews: Api<SubjectAccessReview> = Api::all(shared.client.clone());
-    let review = reviews
-        .create(&PostParams::default(), &review)
-        .await
-        .map_err(|error| {
-            warn!(%error, "cannot review the access");
-            Refusal::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "cannot review the access",
-            )
-        })?;
-    Ok(review
-        .status
-        .is_some_and(|status| status.allowed && status.denied != Some(true)))
+    let started = Instant::now();
+    let review = reviews.create(&PostParams::default(), &review).await;
+    shared.metrics.reviewed(
+        Delegated::Authorization,
+        status_of(&review),
+        started.elapsed(),
+    );
+    let review = review.map_err(|error| {
+        warn!(%error, "cannot review the access");
+        Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot review the access",
+        )
+    })?;
+    Ok(match review.status {
+        Some(status) if status.denied == Some(true) => Decision::Denied,
+        Some(status) if status.allowed => Decision::Allowed,
+        _ => Decision::NoOpinion,
+    })
 }
 
 fn group(shared: &Shared) -> APIGroup {
@@ -287,6 +444,9 @@ where
     .map_err(|_| Refusal::new(StatusCode::REQUEST_TIMEOUT, "the request took too long"))?
     .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, error.to_string()))?
     .to_bytes();
+    shared
+        .metrics
+        .received(shared.group.as_str(), name, body.len());
     let challenge::Request { request } = serde_json::from_slice(&body)
         .map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, format!("no challenge: {error}")))?;
     let (uid, action, fqdn) = (

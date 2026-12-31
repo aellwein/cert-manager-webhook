@@ -31,9 +31,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     api,
+    metrics::Metrics,
     review::Reviews,
     serving::Serving,
-    solver::{Erased, Solver},
+    solver::{BoxError, Erased, Solver},
     tls::{Settings, Source, TlsError},
 };
 
@@ -98,6 +99,9 @@ pub enum ServeError {
     /// It cannot speak TLS.
     #[error(transparent)]
     Tls(#[from] TlsError),
+    /// The metrics cannot be set up.
+    #[error("cannot set up the metrics")]
+    Metrics(#[source] BoxError),
     /// It cannot listen, or not be told to stop.
     #[error("cannot serve")]
     Io(#[from] io::Error),
@@ -109,6 +113,7 @@ pub(crate) struct Shared {
     pub(crate) client: Client,
     pub(crate) solvers: BTreeMap<String, Arc<dyn Erased>>,
     pub(crate) reviews: Reviews,
+    pub(crate) metrics: Metrics,
     /// The connections and solver calls that run.
     pub(crate) tasks: TaskTracker,
 }
@@ -116,7 +121,9 @@ pub(crate) struct Shared {
 /// The server of a webhook with its solvers.
 #[must_use]
 pub struct Webhook {
-    shared: Shared,
+    group: GroupName,
+    client: Client,
+    solvers: BTreeMap<String, Arc<dyn Erased>>,
     reload: Duration,
 }
 
@@ -125,13 +132,9 @@ impl Webhook {
     /// reviews the access of callers.
     pub fn new(group: GroupName, client: Client) -> Self {
         Self {
-            shared: Shared {
-                group,
-                client,
-                solvers: BTreeMap::new(),
-                reviews: Reviews::default(),
-                tasks: TaskTracker::new(),
-            },
+            group,
+            client,
+            solvers: BTreeMap::new(),
             reload: RELOAD,
         }
     }
@@ -150,10 +153,10 @@ impl Webhook {
         if !usable {
             return Err(RegisterError::Name(name));
         }
-        if self.shared.solvers.contains_key(&name) {
+        if self.solvers.contains_key(&name) {
             return Err(RegisterError::Twice(name));
         }
-        self.shared.solvers.insert(name, Arc::new(solver));
+        self.solvers.insert(name, Arc::new(solver));
         Ok(self)
     }
 
@@ -188,7 +191,7 @@ impl Webhook {
     /// Fails if the certificates or the settings of authentication cannot be read at the start.
     /// Later failures to read them are logged, and the last ones stay.
     pub async fn serve(
-        mut self,
+        self,
         listener: TcpListener,
         serving: Serving,
         stop: impl Future<Output = ()>,
@@ -197,8 +200,14 @@ impl Webhook {
             warn!(flags = ?serving.ignored, "these arguments do nothing here");
         }
         let http2 = serving.http2;
-        self.shared.reviews = Reviews::new(serving.allow_cache_ttl, serving.deny_cache_ttl);
-        let shared = Arc::new(self.shared);
+        let shared = Arc::new(Shared {
+            metrics: Metrics::new().map_err(|error| ServeError::Metrics(error.into()))?,
+            reviews: Reviews::new(serving.allow_cache_ttl, serving.deny_cache_ttl),
+            group: self.group,
+            client: self.client,
+            solvers: self.solvers,
+            tasks: TaskTracker::new(),
+        });
         let source = Source::load(&serving, &shared.client).await?;
         let (settings, current) = watch::channel(source.settings(&serving)?);
         let reloading = reload(
@@ -293,8 +302,14 @@ async fn connection(
     let acceptor = TlsAcceptor::from(Arc::clone(&settings.tls));
     let stream = match time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
         Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => return debug!(%error, "no TLS connection"),
-        Err(_) => return debug!("the TLS handshake took too long"),
+        Ok(Err(error)) => {
+            shared.metrics.handshake_failed();
+            return debug!(%error, "no TLS connection");
+        }
+        Err(_) => {
+            shared.metrics.handshake_failed();
+            return debug!("the TLS handshake took too long");
+        }
     };
     let peer = stream
         .get_ref()
