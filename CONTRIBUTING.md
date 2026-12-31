@@ -1,0 +1,53 @@
+# Contributing
+
+Thank you for your interest in cert-manager-webhook. This page describes how to propose a change.
+
+## Reporting bugs and requesting features
+
+Open an issue on GitHub. Include the commit you use, the versions of Kubernetes and cert-manager, the arguments
+of the webhook and the smallest solver or configuration that shows the problem. Remove secrets such as API
+tokens of a DNS provider, private keys and kubeconfigs before you post anything.
+
+For security problems, do not open a public issue. Follow [SECURITY.md](SECURITY.md) and report them privately
+instead.
+
+## Requirements for a change
+
+- **Format the code.** Run `cargo fmt` before you push.
+- **Keep clippy clean.** Run `cargo clippy --all-targets -- -D warnings` and fix every warning.
+- **Do not panic.** The server handles input from the network. Return an error instead of using `unwrap`, which
+  the lints report outside of tests. `unsafe` code is forbidden.
+- **Keep the tests passing.** Run `cargo test`, and the [conformance and end-to-end tests](README.md#development)
+  when the change affects what the server does.
+- **Document the code.** Every public item needs a doc comment. Say why, not only what.
+- **Add tests for behavior changes.** The tests in [tests/server.rs](tests/server.rs) run the server over TLS
+  against a fake Kubernetes API.
+- **Test the refusals.** This library decides who may change DNS records. For every check that refuses a
+  request, add a test that fails when the check is removed.
+- **Stay compatible with the Go webhooks.** Existing deployments must keep working, with their arguments and
+  their permissions.
+- **Keep secrets out of the tests.** Generate keys and certificates when the test runs.
+- **Accept compatible versions of dependencies.** Write them without `=`. An exact requirement in a library
+  keeps applications from updating.
+- **Pin GitHub Actions and container images.** Use the full commit SHA with the version as a trailing comment,
+  and pin images by digest.
+- **Keep the minimum Rust version.** `rust-version` in `Cargo.toml` is the oldest supported compiler. Do not
+  use newer language features without raising it in the same pull request.
+- **Keep the scope small.** One pull request should contain one logical change.
+- **Describe the change.** Write commit messages as `scope: description`, for example
+  `auth: cache access reviews`. Explain why in the body when the diff does not make it obvious.
+- **Update the docs.** If a change affects the arguments, the permissions or the public API, update the README
+  and the doc comments in the same pull request.
+
+## Pull requests
+
+1. Create a branch from `main`.
+2. Make the change, with tests and documentation where needed.
+3. Open a pull request against `main` and describe what changed and why. If it has more than one commit, list
+   them.
+4. All checks must pass before it is merged: `check` (format, clippy, tests), `conformance` and `e2e`.
+
+## Licensing
+
+By contributing, you agree that your contribution is licensed under the [Apache License 2.0](LICENSE), as
+section 5 of that license provides.
