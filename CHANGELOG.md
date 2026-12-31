@@ -1,0 +1,22 @@
+# Changelog
+
+This file lists what changes between releases. The versions follow [SemVer](https://semver.org/) for the
+public API of the crate, and for what a webhook built with it does with its arguments.
+
+## Unreleased
+
+The first release.
+
+### Added
+
+- The aggregated API server of a cert-manager DNS01 webhook: discovery, challenge requests and health checks.
+- The `Solver` trait and the `Webhook` that serves the solvers, with `Secrets` to read what they need.
+- Authentication of the front proxy with the CA of the cluster, which is watched, and access reviews of its
+  users, which are cached.
+- `Serving::from_args`, which takes the arguments of the Go webhooks. Those that change who is let in and are
+  not supported are refused.
+- A self-signed certificate if none is given.
+- Limits on requests in flight, HTTP/2 streams, header size and idle connections.
+- `/metrics` with the metrics of the Go webhooks.
+- Support for Linux on amd64, arm64, arm/v7, ppc64le, riscv64 and s390x. On riscv64 and s390x, build against
+  glibc.

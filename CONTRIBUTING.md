@@ -81,6 +81,17 @@ The conformance and end-to-end tests are not part of the report.
 4. All checks must pass before it is merged: `check` (format, clippy, tests), `conformance`,
    `e2e` and `platform`.
 
+## Releases
+
+A release is made from `main`:
+
+1. Set the version in `Cargo.toml` and `Cargo.lock`, and turn `## Unreleased` in [CHANGELOG.md](CHANGELOG.md)
+   into `## <version> - <date>`.
+2. Once that is merged, push a signed tag of the same name, such as `git tag -s 0.1.0`.
+3. The release workflow checks the tag, builds and signs the crate, and waits for approval in the
+   `crates-io` environment before it publishes to crates.io.
+4. Look at the draft of the GitHub release and publish it.
+
 ## Licensing
 
 By contributing, you agree that your contribution is licensed under the [Apache License 2.0](LICENSE), as

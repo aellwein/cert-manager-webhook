@@ -21,6 +21,10 @@ Webhooks:
 - [ ] The netcup webhook ported to this library
 - [ ] An upgrade of a running Go webhook with `helm upgrade`
 
+Releases:
+
+- [ ] Publishing to crates.io, with approval
+
 Supported platforms, Linux on:
 
 - [x] amd64
