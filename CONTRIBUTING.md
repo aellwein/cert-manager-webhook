@@ -39,6 +39,17 @@ instead.
 - **Update the docs.** If a change affects the arguments, the permissions or the public API, update the README
   and the doc comments in the same pull request.
 
+## Coverage
+
+CI measures coverage with `cargo-llvm-cov` and uploads it to Codecov. To see it locally, install
+`cargo-llvm-cov` and run:
+
+```sh
+cargo llvm-cov
+```
+
+The conformance and end-to-end tests are not part of the report.
+
 ## Pull requests
 
 1. Create a branch from `main`.
