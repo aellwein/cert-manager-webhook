@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/cert-manager/cert-manager v1.22.0
-	k8s.io/apiextensions-apiserver v0.37.4
+	k8s.io/apiextensions-apiserver v0.38.0
 	k8s.io/client-go v0.38.0
 )
 
@@ -35,8 +35,8 @@ require (
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	go.opentelemetry.io/otel v1.47.0 // indirect
-	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	go.opentelemetry.io/otel v1.48.0 // indirect
+	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
@@ -50,8 +50,9 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	k8s.io/api v0.38.0 // indirect
+	k8s.io/apiextensions-api v0.38.0 // indirect
 	k8s.io/apimachinery v0.38.0 // indirect
-	k8s.io/component-base v0.37.4 // indirect
+	k8s.io/component-base v0.38.0 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20261014044854-ca3452a79603 // indirect
 	k8s.io/utils v0.0.0-20261209134722-0fdc4ec4e9cd // indirect
