@@ -27,6 +27,7 @@ A webhook decides which version of the Kubernetes API it is built for: enable on
 | `--tls-cert-file`, `--tls-private-key-file`                  | required                      |
 | `--secure-port`, `--bind-address`                            | applied                       |
 | `--tls-min-version`, `--disable-http2-serving`               | applied, TLS 1.2 at least     |
+| `--http2-max-streams-per-connection`                         | applied, 1000 by default      |
 | `-v`, `--logging-format`                                     | handed to the application     |
 | `--authorization-webhook-cache-authorized-ttl`,              | applied, 10 seconds each by   |
 | `--authorization-webhook-cache-unauthorized-ttl`             | default                       |
@@ -46,6 +47,9 @@ The charts of the Go webhooks pass only flags of the first two rows.
   10 seconds, as the Go library does.
 - Discovery, the challenge requests, `/metrics` and `/healthz`, `/livez`, `/readyz`.
 - Finishes a solver call also if the caller no longer waits.
+- Takes on as much as the Go library: 400 reading and 200 changing requests at a time (`429` beyond that,
+  but not for `system:masters`), 1 MiB of headers, and it closes connections after 90 seconds without a
+  request (HTTP/1 after 32). Like the Go library, it does not limit the number of connections.
 
 ## Metrics
 
@@ -62,8 +66,8 @@ accepted for this path only.
 ## Permissions
 
 The service account needs the role `extension-apiserver-authentication-reader` in `kube-system`, the cluster
-role `system:auth-delegator` (access and token reviews), and `get` on the secrets that solvers read. cert-manager needs `create` on the
-resources of the API group.
+role `system:auth-delegator` (access and token reviews), and `get` on the secrets that solvers read.
+cert-manager needs `create` on the resources of the API group.
 
 ## Known gaps
 
@@ -71,7 +75,7 @@ Compared with the Go webhooks:
 
 - [x] Caching of access reviews
 - [x] A metrics endpoint
-- [ ] A limit on the number of connections
+- [x] Limits on requests in flight, HTTP/2 streams, header size and idle connections
 - [ ] Watching the CA of the front proxy, which is polled every 30 seconds. Open connections keep what they
       began with.
 - [ ] The flags that are refused above

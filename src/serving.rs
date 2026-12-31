@@ -65,6 +65,9 @@ pub struct Serving {
     pub min_tls_version: TlsVersion,
     /// Whether HTTP/2 is offered.
     pub http2: bool,
+    /// How many requests an HTTP/2 connection may run at a time,
+    /// `--http2-max-streams-per-connection`.
+    pub http2_max_streams: u32,
     /// How long an access review that allows is remembered,
     /// `--authorization-webhook-cache-authorized-ttl`. Zero asks every time.
     pub allow_cache_ttl: Duration,
@@ -81,6 +84,11 @@ pub struct Serving {
 
 const CERTIFICATE: &str = "--tls-cert-file";
 const KEY: &str = "--tls-private-key-file";
+
+/// The streams of an HTTP/2 connection, as the Go webhooks have them, and what they take if zero
+/// is asked for.
+const STREAMS: u32 = 1000;
+const STREAMS_FOR_ZERO: u32 = 100;
 
 /// How long the Go webhooks remember an access review.
 const REVIEW_TTL: Duration = Duration::from_secs(10);
@@ -99,7 +107,6 @@ const WITHOUT_EFFECT: &[&str] = &[
     "--cert-dir",
     "--contention-profiling",
     "--enable-priority-and-fairness",
-    "--http2-max-streams-per-connection",
     "--log-flush-frequency",
     "--permit-address-sharing",
     "--permit-port-sharing",
@@ -227,6 +234,7 @@ impl Serving {
             key: key.into(),
             min_tls_version: TlsVersion::default(),
             http2: true,
+            http2_max_streams: STREAMS,
             allow_cache_ttl: REVIEW_TTL,
             deny_cache_ttl: REVIEW_TTL,
             verbosity: 0,
@@ -239,8 +247,8 @@ impl Serving {
     /// unchanged.
     ///
     /// `--tls-cert-file`, `--tls-private-key-file`, `--secure-port`, `--bind-address`,
-    /// `--tls-min-version`, `--disable-http2-serving`, `-v`, `--logging-format` and the two
-    /// `--authorization-webhook-cache-*-ttl` take effect.
+    /// `--tls-min-version`, `--disable-http2-serving`, `--http2-max-streams-per-connection`, `-v`,
+    /// `--logging-format` and the two `--authorization-webhook-cache-*-ttl` take effect.
     /// Flags that tune what this server does not have are collected in
     /// [`ignored`](Self::ignored). A value follows `=` or is the next argument. A flag that is
     /// given twice counts the last time.
@@ -290,6 +298,12 @@ impl Serving {
                 }
                 "--authorization-webhook-cache-unauthorized-ttl" => {
                     serving.deny_cache_ttl = duration(given()?).ok_or_else(wrong)?;
+                }
+                "--http2-max-streams-per-connection" => {
+                    serving.http2_max_streams = match given()?.parse().map_err(|_| wrong())? {
+                        0 => STREAMS_FOR_ZERO,
+                        streams => streams,
+                    };
                 }
                 "--v" => serving.verbosity = given()?.parse().map_err(|_| wrong())?,
                 "--logging-format" => {
@@ -377,6 +391,19 @@ mod tests {
         assert!(!serving.http2);
         assert_eq!(serving.log_format, LogFormat::Json);
         assert_eq!(serving.address, "127.0.0.1:8443".parse().unwrap());
+    }
+
+    #[test]
+    fn reads_how_many_streams_a_connection_may_have() {
+        let streams = |value: &str| {
+            let flag = format!("--http2-max-streams-per-connection={value}");
+            with_chart(&[&flag]).map(|serving| serving.http2_max_streams)
+        };
+
+        assert_eq!(with_chart(&[]).unwrap().http2_max_streams, 1000);
+        assert_eq!(streams("7"), Ok(7));
+        assert_eq!(streams("0"), Ok(100));
+        assert!(streams("-1").is_err());
     }
 
     #[test]

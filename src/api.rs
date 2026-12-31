@@ -182,6 +182,12 @@ where
             "the method is not allowed here",
         ));
     }
+    let mutating = expected == Method::POST;
+    let place = shared.in_flight.take(mutating);
+    // Those who may do everything are answered however busy it is.
+    if place.is_none() && !user.groups.iter().any(|group| group == MASTERS) {
+        return Ok(too_busy(shared, &route));
+    }
     authorize(shared, user, &path, &route).await?;
     match route {
         Route::Group => Ok(json(StatusCode::OK, &group(shared))),
@@ -205,6 +211,33 @@ where
             Ok(response)
         }
     }
+}
+
+/// Tells the caller to come back, as the Go library does.
+fn too_busy(shared: &Shared, route: &Route<'_>) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from_static(
+        b"Too many requests, please try again later.\n",
+    )));
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Route::Solver(name, _) = route {
+        let target = Target::Solver {
+            group: shared.group.as_str(),
+            solver: name,
+        };
+        shared.metrics.answered(
+            target,
+            response.status().as_u16(),
+            size(&response),
+            Duration::ZERO,
+        );
+    }
+    response
 }
 
 /// Who sent the request: the user that the front proxy names, or for the metrics, which the API

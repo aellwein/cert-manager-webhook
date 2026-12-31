@@ -5,17 +5,14 @@
 //! Accepts connections until told to stop.
 
 use std::{
-    collections::BTreeMap, convert::Infallible, future::Future, io, str::FromStr, sync::Arc,
-    time::Duration,
+    collections::BTreeMap, convert::Infallible, future::Future, io, pin::pin, str::FromStr,
+    sync::Arc, time::Duration,
 };
 
 use hyper::service::service_fn;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
-    server::{
-        conn::auto::Builder,
-        graceful::{GracefulShutdown, Watcher},
-    },
+    server::conn::auto::Builder,
 };
 use kube::Client;
 use thiserror::Error;
@@ -26,11 +23,12 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, info, warn};
 
 use crate::{
     api,
+    limits::{self, InFlight},
     metrics::Metrics,
     review::Reviews,
     serving::Serving,
@@ -42,6 +40,8 @@ use crate::{
 const RELOAD: Duration = Duration::from_secs(30);
 /// How long a client may take for the TLS handshake.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+/// How long an idle connection may take to close.
+const CLOSING: Duration = Duration::from_secs(10);
 /// How long requests and solvers may go on once the server is to stop.
 const DRAIN: Duration = Duration::from_secs(20);
 
@@ -114,6 +114,7 @@ pub(crate) struct Shared {
     pub(crate) solvers: BTreeMap<String, Arc<dyn Erased>>,
     pub(crate) reviews: Reviews,
     pub(crate) metrics: Metrics,
+    pub(crate) in_flight: InFlight,
     /// The connections and solver calls that run.
     pub(crate) tasks: TaskTracker,
 }
@@ -199,12 +200,13 @@ impl Webhook {
         if !serving.ignored.is_empty() {
             warn!(flags = ?serving.ignored, "these arguments do nothing here");
         }
-        let http2 = serving.http2;
+        let (http2, streams) = (serving.http2, serving.http2_max_streams);
         let shared = Arc::new(Shared {
             metrics: Metrics::new().map_err(|error| ServeError::Metrics(error.into()))?,
             reviews: Reviews::new(serving.allow_cache_ttl, serving.deny_cache_ttl),
             group: self.group,
             client: self.client,
+            in_flight: InFlight::default(),
             solvers: self.solvers,
             tasks: TaskTracker::new(),
         });
@@ -217,18 +219,21 @@ impl Webhook {
             settings,
             self.reload,
         );
-        let graceful = GracefulShutdown::new();
+        let closing = CancellationToken::new();
         info!(group = shared.group.as_str(), "serving");
 
         let accepting = async {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
-                        let settings = Arc::clone(&current.borrow());
-                        let watcher = graceful.watcher();
-                        let connection =
-                            connection(Arc::clone(&shared), settings, stream, watcher, http2);
-                        shared.tasks.spawn(connection);
+                        let connection = Connection {
+                            shared: Arc::clone(&shared),
+                            settings: Arc::clone(&current.borrow()),
+                            closing: closing.clone(),
+                            http2,
+                            streams,
+                        };
+                        shared.tasks.spawn(connection.serve(stream));
                     }
                     // Such as too many open files, which may pass.
                     Err(error) => {
@@ -246,10 +251,9 @@ impl Webhook {
 
         info!("stopping");
         drop(listener);
+        closing.cancel();
         shared.tasks.close();
-        let drained = async {
-            tokio::join!(graceful.shutdown(), shared.tasks.wait());
-        };
+        let drained = shared.tasks.wait();
         if time::timeout(DRAIN, drained).await.is_err() {
             warn!("leaving what still runs");
         }
@@ -292,48 +296,104 @@ async fn reload(
     }
 }
 
-async fn connection(
+/// What a connection is served with.
+struct Connection {
     shared: Arc<Shared>,
     settings: Arc<Settings>,
-    stream: TcpStream,
-    watcher: Watcher,
+    /// Cancelled once the server stops.
+    closing: CancellationToken,
     http2: bool,
-) {
-    let acceptor = TlsAcceptor::from(Arc::clone(&settings.tls));
-    let stream = match time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            shared.metrics.handshake_failed();
-            return debug!(%error, "no TLS connection");
-        }
-        Err(_) => {
-            shared.metrics.handshake_failed();
-            return debug!("the TLS handshake took too long");
-        }
-    };
-    let peer = stream
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(<[_]>::first)
-        .map(|certificate| certificate.clone().into_owned());
-    let service = service_fn(move |request| {
-        let (shared, settings, peer) = (Arc::clone(&shared), Arc::clone(&settings), peer.clone());
-        async move { Ok::<_, Infallible>(api::handle(&shared, &settings, peer.as_ref(), request).await) }
-    });
-    let mut server = Builder::new(TokioExecutor::new());
-    server.http1().timer(TokioTimer::new());
-    server.http2().timer(TokioTimer::new());
-    if !http2 {
-        server = server.http1_only();
-    }
-    let served = watcher.watch(
+    streams: u32,
+}
+
+impl Connection {
+    async fn serve(self, stream: TcpStream) {
+        let Self {
+            shared,
+            settings,
+            closing,
+            http2,
+            streams,
+        } = self;
+        let acceptor = TlsAcceptor::from(Arc::clone(&settings.tls));
+        let stream = match time::timeout(HANDSHAKE, acceptor.accept(stream)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                shared.metrics.handshake_failed();
+                return debug!(%error, "no TLS connection");
+            }
+            Err(_) => {
+                shared.metrics.handshake_failed();
+                return debug!("the TLS handshake took too long");
+            }
+        };
+        let peer = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(<[_]>::first)
+            .map(|certificate| certificate.clone().into_owned());
+        let (running, watched) = watch::channel(0);
+        let service = service_fn(move |request| {
+            let (shared, settings, peer) =
+                (Arc::clone(&shared), Arc::clone(&settings), peer.clone());
+            let running = Running::new(running.clone());
+            async move {
+                let _running = running;
+                let response = api::handle(&shared, &settings, peer.as_ref(), request).await;
+                Ok::<_, Infallible>(response)
+            }
+        });
+        let mut server = Builder::new(TokioExecutor::new());
         server
-            .serve_connection(TokioIo::new(stream), service)
-            .into_owned(),
-    );
-    if let Err(error) = served.await {
-        debug!(%error, "the connection failed");
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(limits::HEADER_PATIENCE)
+            .max_headers(limits::HEADERS)
+            .max_buf_size(limits::HEADER_BYTES as usize);
+        server
+            .http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(streams)
+            .max_header_list_size(limits::HEADER_BYTES);
+        if !http2 {
+            server = server.http1_only();
+        }
+        let served = server.serve_connection(TokioIo::new(stream), service);
+        let mut served = pin!(served.into_owned());
+        let ended = tokio::select! {
+            ended = served.as_mut() => ended,
+            () = closing.cancelled() => {
+                served.as_mut().graceful_shutdown();
+                served.await
+            }
+            () = limits::idle(watched, limits::IDLE) => {
+                served.as_mut().graceful_shutdown();
+                match time::timeout(CLOSING, served).await {
+                    Ok(ended) => ended,
+                    Err(_) => return debug!("the idle connection does not close"),
+                }
+            }
+        };
+        if let Err(error) = ended {
+            debug!(%error, "the connection failed");
+        }
+    }
+}
+
+/// A request that a connection runs, counted until dropped.
+struct Running(watch::Sender<usize>);
+
+impl Running {
+    fn new(count: watch::Sender<usize>) -> Self {
+        count.send_modify(|count| *count += 1);
+        Self(count)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 

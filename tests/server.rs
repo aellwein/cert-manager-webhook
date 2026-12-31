@@ -21,7 +21,12 @@ use rcgen::{
 use reqwest::{Certificate, Client, Identity, StatusCode, Version, tls};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, oneshot},
+    task::{JoinHandle, JoinSet},
+    time,
+};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_partial_json, method, path},
@@ -35,6 +40,9 @@ const GROUP: &str = "acme.example.com";
 struct Test {
     /// Counts the calls that ran to their end.
     ended: Arc<AtomicUsize>,
+    /// The calls with the key `held` wait for this.
+    held: Arc<Semaphore>,
+    holding: Arc<AtomicUsize>,
 }
 
 impl Solver for Test {
@@ -45,6 +53,10 @@ impl Solver for Test {
     }
 
     async fn present(&self, challenge: &Challenge) -> Result<(), Self::Error> {
+        if challenge.key == "held" {
+            self.holding.fetch_add(1, Ordering::SeqCst);
+            drop(self.held.acquire().await);
+        }
         if challenge.key == "slow" {
             time::sleep(Duration::from_millis(300)).await;
         }
@@ -85,6 +97,8 @@ struct Server {
     serving_ca: Ca,
     proxy_ca: Ca,
     ended: Arc<AtomicUsize>,
+    held: Arc<Semaphore>,
+    holding: Arc<AtomicUsize>,
     stop: oneshot::Sender<()>,
     served: JoinHandle<()>,
     _files: TempDir,
@@ -148,9 +162,13 @@ async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
     let port = listener.local_addr().unwrap().port();
     let client = kube::Client::try_from(kube::Config::new(api.uri().parse().unwrap())).unwrap();
     let ended = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(Semaphore::new(0));
+    let holding = Arc::new(AtomicUsize::new(0));
     let webhook = Webhook::new(GROUP.parse().unwrap(), client)
         .solver(Test {
             ended: Arc::clone(&ended),
+            held: Arc::clone(&held),
+            holding: Arc::clone(&holding),
         })
         .unwrap()
         .reload_every(Duration::from_millis(50));
@@ -165,6 +183,8 @@ async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
         serving_ca,
         proxy_ca,
         ended,
+        held,
+        holding,
         stop,
         served,
         _files: files,
@@ -460,6 +480,69 @@ async fn lets_a_token_read_only_the_metrics() {
         get(&discovery, Some("not-a-real-token")).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takes_only_so_many_calls_at_a_time() {
+    let server = start().await;
+    let client = server.proxy();
+    let url = format!("{}/apis/{GROUP}/v1alpha1/test", server.url);
+    let call = |group: &str, key: &str| {
+        let body = json!({ "request": {
+            "uid": "1", "action": "Present", "type": "dns-01", "dnsName": "example.com", "key": key,
+            "resourceNamespace": "default", "allowAmbientCredentials": false,
+        }});
+        client
+            .post(&url)
+            .header("X-Remote-User", "cert-manager")
+            .header("X-Remote-Group", group)
+            .json(&body)
+            .send()
+    };
+    let mut held = JoinSet::new();
+    for _ in 0..200 {
+        held.spawn(call("some", "held"));
+    }
+    let all_held = async {
+        while server.holding.load(Ordering::SeqCst) < 200 {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    time::timeout(Duration::from_secs(20), all_held)
+        .await
+        .unwrap();
+
+    let refused = call("some", "k").await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    let admin = call("system:masters", "k").await.unwrap();
+    assert_eq!(admin.status(), StatusCode::CREATED);
+
+    server.held.add_permits(200);
+    for answer in held.join_all().await {
+        assert_eq!(answer.unwrap().status(), StatusCode::CREATED);
+    }
+    let again = call("some", "k").await.unwrap();
+    assert_eq!(again.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn takes_the_headers_of_a_user_in_many_groups() {
+    for http2 in [true, false] {
+        let server = start_with(|serving| serving.http2 = http2).await;
+        let mut request = server
+            .proxy()
+            .get(format!("{}/apis/{GROUP}/v1alpha1", server.url))
+            .header("X-Remote-User", "cert-manager");
+        // More than 100 headers and 16 KiB.
+        for group in 0..300 {
+            request = request.header("X-Remote-Group", format!("{group:-<100}"));
+        }
+
+        let answer = request.send().await.unwrap();
+
+        assert_eq!(answer.status(), StatusCode::OK, "HTTP/2: {http2}");
+    }
 }
 
 #[tokio::test]
