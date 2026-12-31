@@ -13,12 +13,12 @@ use std::{
     time::Duration,
 };
 
-use cert_manager_webhook::{Challenge, Serving, Solver, Webhook, read_secret};
+use cert_manager_webhook::{Challenge, Serving, Solver, TlsVersion, Webhook, read_secret};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair,
 };
-use reqwest::{Certificate, Client, Identity, StatusCode};
+use reqwest::{Certificate, Client, Identity, StatusCode, Version, tls};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time};
@@ -105,6 +105,10 @@ fn config_map(ca: &Ca) -> ResponseTemplate {
 }
 
 async fn start() -> Server {
+    start_with(|_| {}).await
+}
+
+async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
     // For `reqwest`, which the tests use as the API server.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (serving_ca, proxy_ca) = (ca("serving"), ca("front proxy"));
@@ -131,11 +135,12 @@ async fn start() -> Server {
 
     let files = TempDir::new().unwrap();
     let (certificate, key) = issue(&serving_ca, "webhook", ExtendedKeyUsagePurpose::ServerAuth);
-    let serving = Serving {
-        address: "127.0.0.1:0".parse().unwrap(),
-        certificate: files.path().join("tls.crt"),
-        key: files.path().join("tls.key"),
-    };
+    let mut serving = Serving::new(
+        "127.0.0.1:0".parse().unwrap(),
+        files.path().join("tls.crt"),
+        files.path().join("tls.key"),
+    );
+    configure(&mut serving);
     fs::write(&serving.certificate, certificate).unwrap();
     fs::write(&serving.key, key).unwrap();
 
@@ -312,6 +317,33 @@ async fn refuses_what_is_no_challenge() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["kind"], "Status");
+}
+
+#[tokio::test]
+async fn speaks_what_the_arguments_ask_for() {
+    let health = async |server: &Server, newest: tls::Version| {
+        let root = Certificate::from_pem(server.serving_ca.pem().as_bytes()).unwrap();
+        let client = Client::builder()
+            .tls_certs_only([root])
+            .tls_version_max(newest)
+            .build()
+            .unwrap();
+        let request = client.get(format!("{}/healthz", server.url));
+        request.send().await.map(|answer| answer.version())
+    };
+
+    let server = start().await;
+    let version = health(&server, tls::Version::TLS_1_2).await.unwrap();
+    assert_eq!(version, Version::HTTP_2);
+
+    let server = start_with(|serving| {
+        serving.min_tls_version = TlsVersion::Tls13;
+        serving.http2 = false;
+    })
+    .await;
+    assert!(health(&server, tls::Version::TLS_1_2).await.is_err());
+    let version = health(&server, tls::Version::TLS_1_3).await.unwrap();
+    assert_eq!(version, Version::HTTP_11);
 }
 
 #[tokio::test]
