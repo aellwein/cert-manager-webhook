@@ -16,10 +16,12 @@ k8s-openapi = "0.29.0"
 kube = { version = "5.3.0", default-features = false, features = ["client", "runtime", "rustls-tls", "aws-lc-rs"] }
 percent-encoding = "2.3.2"
 prometheus = { version = "0.14.0", default-features = false }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 thiserror = "2.0.27"
+time = "0.3.44"
 tokio = { version = "1.55.1", features = ["rt", "macros", "net", "signal", "time", "sync", "fs"] }
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
@@ -31,7 +33,6 @@ x509-parser = "0.18.1"
 prometheus = { version = "0.14.0", default-features = false, features = ["process"] }
 
 [dev-dependencies]
-rcgen = "0.14.12"
 serde = { version = "1.0.230", features = ["derive"] }
 reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider", "http2", "json"] }
 tempfile = "3.27.0"

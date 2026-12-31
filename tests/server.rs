@@ -192,8 +192,11 @@ async fn start_with_reload(reload: Duration, configure: impl FnOnce(&mut Serving
         files.path().join("tls.key"),
     );
     configure(&mut serving);
-    fs::write(&serving.certificate, certificate).unwrap();
-    fs::write(&serving.key, key).unwrap();
+    // Else the server makes its own.
+    if !serving.self_signed {
+        fs::write(&serving.certificate, certificate).unwrap();
+        fs::write(&serving.key, key).unwrap();
+    }
 
     let listener = TcpListener::bind(serving.address).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -654,6 +657,32 @@ async fn takes_over_a_new_ca_of_the_front_proxy() {
         }
     };
     time::timeout(Duration::from_secs(5), taken).await.unwrap();
+}
+
+#[tokio::test]
+async fn serves_with_a_certificate_of_its_own_if_none_is_given() {
+    let server = start_with(|serving| serving.self_signed = true).await;
+    let made = server.files.path().join("tls.crt");
+    let written = async {
+        loop {
+            match fs::read(&made) {
+                Ok(pem) if !pem.is_empty() => break pem,
+                _ => time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let pem = time::timeout(Duration::from_secs(5), written)
+        .await
+        .unwrap();
+    // The chain is written in one go, the CA comes last.
+    let ca = Certificate::from_pem_bundle(&pem).unwrap().pop().unwrap();
+    let client = Client::builder().tls_certs_only([ca]).build().unwrap();
+
+    for host in ["localhost", "127.0.0.1"] {
+        let url = format!("{}/healthz", server.url.replace("localhost", host));
+        let answer = client.get(url).send().await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK, "{host}");
+    }
 }
 
 #[tokio::test]

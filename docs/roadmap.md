@@ -12,8 +12,8 @@ Gaps compared with the Go webhooks:
 - [x] A metrics endpoint
 - [x] Limits on requests in flight, HTTP/2 streams, header size and idle connections
 - [x] Watching the CA of the front proxy
-- [ ] The [flags that are refused](arguments.md)
-- [ ] Generating a certificate if none is given
+- [x] Generating a certificate if none is given
+- [ ] The [flags that are refused](arguments.md), low priority
 
 Webhooks:
 

@@ -48,6 +48,7 @@ mod limits;
 mod metrics;
 mod review;
 mod secret;
+mod self_signed;
 mod server;
 mod serving;
 mod solver;

@@ -61,6 +61,8 @@ pub struct Serving {
     pub certificate: PathBuf,
     /// Its private key, in PEM.
     pub key: PathBuf,
+    /// Whether to make a self-signed certificate at these paths if none is there.
+    pub self_signed: bool,
     /// The oldest version of TLS that is spoken.
     pub min_tls_version: TlsVersion,
     /// Whether HTTP/2 is offered.
@@ -85,6 +87,10 @@ pub struct Serving {
 const CERTIFICATE: &str = "--tls-cert-file";
 const KEY: &str = "--tls-private-key-file";
 
+/// Where the Go webhooks put the certificate that they make, and what they call it.
+const CERT_DIR: &str = "apiserver.local.config/certificates";
+const PAIR: &str = "apiserver";
+
 /// The streams of an HTTP/2 connection, as the Go webhooks have them, and what they take if zero
 /// is asked for.
 const STREAMS: u32 = 1000;
@@ -104,7 +110,6 @@ const WITHOUT_EFFECT: &[&str] = &[
     "--authentication-skip-lookup",
     "--authentication-token-webhook-cache-ttl",
     "--authentication-tolerate-lookup-failure",
-    "--cert-dir",
     "--contention-profiling",
     "--enable-priority-and-fairness",
     "--log-flush-frequency",
@@ -232,6 +237,7 @@ impl Serving {
             address,
             certificate: certificate.into(),
             key: key.into(),
+            self_signed: false,
             min_tls_version: TlsVersion::default(),
             http2: true,
             http2_max_streams: STREAMS,
@@ -246,21 +252,23 @@ impl Serving {
     /// Reads the arguments that webhooks written in Go take, so that their deployments work
     /// unchanged.
     ///
-    /// `--tls-cert-file`, `--tls-private-key-file`, `--secure-port`, `--bind-address`,
+    /// `--tls-cert-file`, `--tls-private-key-file`, `--cert-dir`, `--secure-port`, `--bind-address`,
     /// `--tls-min-version`, `--disable-http2-serving`, `--http2-max-streams-per-connection`, `-v`,
     /// `--logging-format` and the two `--authorization-webhook-cache-*-ttl` take effect.
     /// Flags that tune what this server does not have are collected in
     /// [`ignored`](Self::ignored). A value follows `=` or is the next argument. A flag that is
-    /// given twice counts the last time.
+    /// given twice counts the last time. Without a certificate and key, a self-signed one is made in
+    /// `--cert-dir`, by default `apiserver.local.config/certificates`, or taken from there.
     ///
     /// # Errors
     ///
-    /// Fails without a certificate and key, on an unknown argument or unusable value, and on a
+    /// Fails with only one of certificate and key, on an unknown argument or unusable value, and on a
     /// flag that would change who is let in or how, such as `--requestheader-client-ca-file`.
     pub fn from_args(arguments: impl IntoIterator<Item = String>) -> Result<Self, ServingError> {
         let mut arguments = arguments.into_iter().peekable();
         let mut certificate = None;
         let mut key = None;
+        let mut directory = PathBuf::from(CERT_DIR);
         let mut address = IpAddr::from(Ipv4Addr::UNSPECIFIED);
         let mut port = 443;
         // The paths and the address are filled in at the end.
@@ -278,6 +286,7 @@ impl Serving {
             match name.as_str() {
                 CERTIFICATE => certificate = Some(PathBuf::from(given()?)),
                 KEY => key = Some(PathBuf::from(given()?)),
+                "--cert-dir" => directory = PathBuf::from(given()?),
                 "--secure-port" => port = given()?.parse().map_err(|_| wrong())?,
                 "--bind-address" => address = given()?.parse().map_err(|_| wrong())?,
                 "--tls-min-version" => {
@@ -321,8 +330,19 @@ impl Serving {
             }
         }
         serving.address = SocketAddr::new(listen_on(address), port);
-        serving.certificate = certificate.ok_or(ServingError::Missing(CERTIFICATE))?;
-        serving.key = key.ok_or(ServingError::Missing(KEY))?;
+        (serving.certificate, serving.key) = match (certificate, key) {
+            (Some(certificate), Some(key)) => (certificate, key),
+            (None, None) if directory.as_os_str().is_empty() => {
+                return Err(ServingError::Value("--cert-dir".to_owned()));
+            }
+            (None, None) => {
+                serving.self_signed = true;
+                let file = |end| directory.join(format!("{PAIR}.{end}"));
+                (file("crt"), file("key"))
+            }
+            (None, Some(_)) => return Err(ServingError::Missing(CERTIFICATE)),
+            (Some(_), None) => return Err(ServingError::Missing(KEY)),
+        };
         Ok(serving)
     }
 }
@@ -354,6 +374,24 @@ mod tests {
         assert_eq!(serving.key, PathBuf::from("/tls/tls.key"));
         assert!(serving.http2);
         assert_eq!(serving.ignored, Vec::<String>::new());
+    }
+
+    #[test]
+    fn makes_a_certificate_only_without_both_files() {
+        let made = read(&[]).unwrap();
+        assert!(made.self_signed);
+        assert_eq!(
+            made.certificate,
+            PathBuf::from("apiserver.local.config/certificates/apiserver.crt")
+        );
+
+        let there = read(&["--cert-dir", "d"]).unwrap();
+        assert_eq!(there.key, PathBuf::from("d/apiserver.key"));
+
+        // The directory says nothing where files are given.
+        let given = with_chart(&["--cert-dir="]).unwrap();
+        assert!(!given.self_signed);
+        assert_eq!(given.certificate, PathBuf::from("/tls/tls.crt"));
     }
 
     #[test]
@@ -457,7 +495,11 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cannot_read() {
-        assert_eq!(read(&[]), Err(ServingError::Missing(CERTIFICATE)));
+        assert_eq!(
+            read(&["--cert-dir="]),
+            Err(ServingError::Value("--cert-dir".to_owned()))
+        );
+        assert_eq!(read(&CHART[1..]), Err(ServingError::Missing(CERTIFICATE)));
         assert_eq!(read(&CHART[..1]), Err(ServingError::Missing(KEY)));
         for wrong in ["--secure-port=x", "--secure-port", "--tls-min-version=1.3"] {
             assert!(
