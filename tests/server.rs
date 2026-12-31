@@ -29,7 +29,7 @@ use tokio::{
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{body_partial_json, method, path},
+    matchers::{body_partial_json, method, path, query_param, query_param_is_missing},
 };
 
 const CONFIG_MAP: &str =
@@ -101,11 +101,17 @@ struct Server {
     holding: Arc<AtomicUsize>,
     stop: oneshot::Sender<()>,
     served: JoinHandle<()>,
-    _files: TempDir,
+    files: TempDir,
 }
 
+const CONFIG_MAPS: &str = "/api/v1/namespaces/kube-system/configmaps";
+
 fn config_map(ca: &Ca) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({
+    ResponseTemplate::new(200).set_body_json(config_map_of(ca))
+}
+
+fn config_map_of(ca: &Ca) -> Value {
+    json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": { "name": "extension-apiserver-authentication" },
@@ -115,7 +121,16 @@ fn config_map(ca: &Ca) -> ResponseTemplate {
             "requestheader-username-headers": r#"["X-Remote-User"]"#,
             "requestheader-group-headers": r#"["X-Remote-Group"]"#,
         },
-    }))
+    })
+}
+
+/// What a watch of the `ConfigMap` answers: its changes, after a moment, so that it is not asked
+/// again at once.
+fn watched(events: &[Value]) -> ResponseTemplate {
+    let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+    ResponseTemplate::new(200)
+        .set_body_raw(lines, "application/json")
+        .set_delay(Duration::from_millis(50))
 }
 
 async fn start() -> Server {
@@ -123,6 +138,10 @@ async fn start() -> Server {
 }
 
 async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
+    start_with_reload(Duration::from_millis(50), configure).await
+}
+
+async fn start_with_reload(reload: Duration, configure: impl FnOnce(&mut Serving)) -> Server {
     // For `reqwest`, which the tests use as the API server.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (serving_ca, proxy_ca) = (ca("serving"), ca("front proxy"));
@@ -130,6 +149,24 @@ async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
     Mock::given(path(CONFIG_MAP))
         .respond_with(config_map(&proxy_ca))
         .with_priority(5)
+        .mount(&api)
+        .await;
+    Mock::given(path(CONFIG_MAPS))
+        .and(query_param("watch", "true"))
+        .respond_with(watched(&[]))
+        .with_priority(5)
+        .mount(&api)
+        .await;
+    let mut listed = config_map_of(&proxy_ca);
+    listed["metadata"]["resourceVersion"] = json!("1");
+    Mock::given(path(CONFIG_MAPS))
+        .and(query_param_is_missing("watch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMapList",
+            "metadata": { "resourceVersion": "1" },
+            "items": [listed],
+        })))
         .mount(&api)
         .await;
     for (user, allowed) in [("cert-manager", true), ("stranger", false)] {
@@ -171,7 +208,7 @@ async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
             holding: Arc::clone(&holding),
         })
         .unwrap()
-        .reload_every(Duration::from_millis(50));
+        .reload_every(reload);
     let (stop, stopped) = oneshot::channel();
     let served = tokio::spawn(async move {
         let stopped = async { drop(stopped.await) };
@@ -187,7 +224,7 @@ async fn start_with(configure: impl FnOnce(&mut Serving)) -> Server {
         holding,
         stop,
         served,
-        _files: files,
+        files,
     }
 }
 
@@ -584,24 +621,96 @@ async fn speaks_what_the_arguments_ask_for() {
 
 #[tokio::test]
 async fn takes_over_a_new_ca_of_the_front_proxy() {
-    let server = start().await;
+    // So rarely are the files read that only the watch can bring the CA in time.
+    let server = start_with_reload(Duration::from_secs(3600), |_| {}).await;
     let renewed = ca("renewed front proxy");
-    let client = server.client(Some((&renewed, "front-proxy-client")));
+    let new = server.client(Some((&renewed, "front-proxy-client")));
+    // Both keep their connection open from one request to the next.
+    let old = server.proxy();
     let url = format!("{}/apis/{GROUP}/v1alpha1", server.url);
-    let request = || {
+    let get = |client: &Client| {
         let request = client.get(&url).header("X-Remote-User", "u");
         request.header("X-Remote-Group", "system:masters").send()
     };
-    assert!(request().await.is_err());
+    assert_eq!(get(&old).await.unwrap().status(), StatusCode::OK);
+    assert!(get(&new).await.is_err());
 
-    Mock::given(path(CONFIG_MAP))
-        .respond_with(config_map(&renewed))
+    let mut changed = config_map_of(&renewed);
+    changed["metadata"]["resourceVersion"] = json!("2");
+    Mock::given(path(CONFIG_MAPS))
+        .and(query_param("watch", "true"))
+        .respond_with(watched(&[json!({ "type": "MODIFIED", "object": changed })]))
         .with_priority(1)
         .mount(&server.api)
         .await;
 
     let taken = async {
-        while request().await.is_err() {
+        while get(&new).await.is_err() {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        // The connection that was opened under the old CA is gone, and no new one is accepted.
+        while get(&old).await.is_ok() {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    time::timeout(Duration::from_secs(5), taken).await.unwrap();
+}
+
+#[tokio::test]
+async fn keeps_the_last_settings_if_the_new_ones_cannot_be_used() {
+    let server = start().await;
+    let url = format!("{}/apis/{GROUP}/v1alpha1", server.url);
+    let get = async || {
+        // A new connection each time, which is verified with the settings of now.
+        let request = server.proxy().get(&url).header("X-Remote-User", "u");
+        let answer = request.header("X-Remote-Group", "system:masters").send();
+        answer.await.map(|answer| answer.status())
+    };
+    assert_eq!(get().await.unwrap(), StatusCode::OK);
+    let mut broken = config_map_of(&server.proxy_ca);
+    broken["metadata"]["resourceVersion"] = json!("2");
+    broken["data"]["requestheader-client-ca-file"] = json!("no certificate");
+    let gone = json!({
+        "apiVersion": "v1", "kind": "Status", "code": 500, "message": "no watch for now",
+    });
+    // First a watch that fails, then a change that cannot be used.
+    for (event, times) in [
+        (json!({ "type": "ERROR", "object": gone }), 1),
+        (json!({ "type": "MODIFIED", "object": broken }), u64::MAX),
+    ] {
+        Mock::given(path(CONFIG_MAPS))
+            .and(query_param("watch", "true"))
+            .respond_with(watched(&[event]))
+            .with_priority(if times == 1 { 1 } else { 2 })
+            .up_to_n_times(times)
+            .mount(&server.api)
+            .await;
+    }
+    fs::remove_file(server.files.path().join("tls.key")).unwrap();
+
+    // Long enough for the watch to be taken up again and the files to be read.
+    time::sleep(Duration::from_secs(2)).await;
+
+    assert_eq!(get().await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn takes_over_a_renewed_serving_certificate() {
+    let server = start().await;
+    let renewed = ca("renewed serving");
+    let (certificate, key) = issue(&renewed, "webhook", ExtendedKeyUsagePurpose::ServerAuth);
+    let client = Client::builder()
+        .tls_certs_only([Certificate::from_pem(renewed.pem().as_bytes()).unwrap()])
+        .build()
+        .unwrap();
+    let url = format!("{}/healthz", server.url);
+    assert!(client.get(&url).send().await.is_err());
+
+    fs::write(server.files.path().join("tls.crt"), certificate).unwrap();
+    fs::write(server.files.path().join("tls.key"), key).unwrap();
+
+    let taken = async {
+        while client.get(&url).send().await.is_err() {
             time::sleep(Duration::from_millis(20)).await;
         }
     };

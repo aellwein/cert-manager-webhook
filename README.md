@@ -42,7 +42,7 @@ The charts of the Go webhooks pass only flags of the first two rows.
 
 - TLS with the mounted certificate, which is read again when it changes.
 - Lets in only the front proxy of the API server, as `kube-system/extension-apiserver-authentication` says,
-  which is also read again.
+  which is watched. When it changes, open connections are closed.
 - Asks the API server with a `SubjectAccessReview` whether the user may do this, and remembers the answer for
   10 seconds, as the Go library does.
 - Discovery, the challenge requests, `/metrics` and `/healthz`, `/livez`, `/readyz`.
@@ -76,8 +76,7 @@ Compared with the Go webhooks:
 - [x] Caching of access reviews
 - [x] A metrics endpoint
 - [x] Limits on requests in flight, HTTP/2 streams, header size and idle connections
-- [ ] Watching the CA of the front proxy, which is polled every 30 seconds. Open connections keep what they
-      began with.
+- [x] Watching the CA of the front proxy
 - [ ] The flags that are refused above
 - [ ] Generating a certificate if none is given
 
