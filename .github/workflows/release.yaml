@@ -114,7 +114,10 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
 
       - name: Format
         run: cargo fmt --check
@@ -153,7 +156,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Package the crate
         run: |
@@ -214,7 +219,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Get a token from crates.io
         id: auth
