@@ -91,7 +91,6 @@ jobs:
     name: platform (${{ matrix.arch }}${{ matrix.toolchain && format(', musl, {0}', matrix.toolchain) || '' }})
     runs-on: ${{ matrix.runner || 'ubuntu-26.04' }}
     timeout-minutes: 30
-    name: platform (${{ matrix.arch }}${{ matrix.toolchain && format(', musl, {0}', matrix.toolchain) || '' }})
     strategy:
       fail-fast: false
       matrix:
