@@ -1,5 +1,5 @@
 // cert-manager-webhook, a library for cert-manager DNS01 webhook solvers
-// Copyright (c) 2026, Alexander Ellwein
+// Copyright (c) 2026-2027, Alexander Ellwein
 // SPDX-License-Identifier: Apache-2.0
 
 //! The certificate that the server makes for itself if none is given, as the Go webhooks do: for

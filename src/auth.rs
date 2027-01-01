@@ -1,5 +1,5 @@
 // cert-manager-webhook, a library for cert-manager DNS01 webhook solvers
-// Copyright (c) 2026, Alexander Ellwein
+// Copyright (c) 2026-2027, Alexander Ellwein
 // SPDX-License-Identifier: Apache-2.0
 
 //! Who sent a request. Only the Kubernetes API server is let in: it shows a client certificate of
