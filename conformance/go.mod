@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/cert-manager/cert-manager v1.22.0
 	k8s.io/apiextensions-apiserver v0.38.0
+	k8s.io/apimachinery v0.38.0
 	k8s.io/client-go v0.38.0
 )
 
@@ -51,7 +52,6 @@ require (
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	k8s.io/api v0.38.0 // indirect
 	k8s.io/apiextensions-api v0.38.0 // indirect
-	k8s.io/apimachinery v0.38.0 // indirect
 	k8s.io/component-base v0.38.0 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
 	k8s.io/kube-openapi v0.0.0-20261014044854-ca3452a79603 // indirect

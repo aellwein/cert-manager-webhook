@@ -20,12 +20,13 @@ use k8s_openapi::{
         },
     },
     apimachinery::pkg::apis::meta::v1::{
-        APIGroup, APIResource, APIResourceList, GroupVersionForDiscovery, Status,
+        APIGroup, APIGroupList, APIResource, APIResourceList, GroupVersionForDiscovery, Status,
     },
 };
 use kube::{Api, api::PostParams};
 use rustls::pki_types::CertificateDer;
 use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::time::{self, Instant};
 use tracing::{error, info, warn};
 
@@ -43,6 +44,11 @@ use crate::{
 const LARGEST_BODY: usize = 3 * 1024 * 1024;
 /// How long the caller is let wait, as of the Kubernetes API server.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// Where discovery starts.
+const ROOT: &str = "/apis";
+/// The API group and the kind of aggregated discovery.
+const DISCOVERY_GROUP: &str = "apidiscovery.k8s.io";
+const DISCOVERY_KIND: &str = "APIGroupDiscoveryList";
 /// Where the metrics are.
 const METRICS: &str = "/metrics";
 /// The group that may do everything.
@@ -65,10 +71,76 @@ impl Refusal {
 
 /// What a path stands for.
 enum Route<'a> {
+    /// All groups, in the version of aggregated discovery that was asked for, if any.
+    Root(Option<Aggregated>),
     Group,
     Resources,
     Metrics,
     Solver(&'a str, Arc<dyn Erased>),
+}
+
+/// The versions of aggregated discovery. They differ in nothing that is written here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aggregated {
+    V2,
+    V2Beta1,
+}
+
+impl Aggregated {
+    /// What the `Accept` headers ask for. As for the Go library, the first type counts that can be
+    /// answered, which is plain JSON as well.
+    fn wanted(headers: &header::HeaderMap) -> Option<Self> {
+        headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .find_map(Self::of_media_type)
+            .flatten()
+    }
+
+    /// The version that a media type names, `Some(None)` for plain JSON, and `None` for a type that
+    /// cannot be answered.
+    fn of_media_type(media_type: &str) -> Option<Option<Self>> {
+        let mut parts = media_type.split(';').map(str::trim);
+        if !matches!(parts.next()?, "application/json" | "application/*" | "*/*") {
+            return None;
+        }
+        let (mut group, mut version, mut kind) = (None, None, None);
+        for (name, value) in parts.filter_map(|part| part.split_once('=')) {
+            match name {
+                "g" => group = Some(value),
+                "v" => version = Some(value),
+                "as" => kind = Some(value),
+                _ => {}
+            }
+        }
+        match (group, version, kind) {
+            (None, None, None) => Some(None),
+            (Some(DISCOVERY_GROUP), Some("v2"), Some(DISCOVERY_KIND)) => Some(Some(Self::V2)),
+            (Some(DISCOVERY_GROUP), Some("v2beta1"), Some(DISCOVERY_KIND)) => {
+                Some(Some(Self::V2Beta1))
+            }
+            _ => None,
+        }
+    }
+
+    fn version(self) -> &'static str {
+        match self {
+            Self::V2 => "v2",
+            Self::V2Beta1 => "v2beta1",
+        }
+    }
+
+    /// The API server tells by the content type whether it got what it asked for.
+    fn content_type(self) -> header::HeaderValue {
+        header::HeaderValue::from_static(match self {
+            Self::V2 => "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+            Self::V2Beta1 => {
+                "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList"
+            }
+        })
+    }
 }
 
 fn json(code: StatusCode, body: &impl Serialize) -> Response<Full<Bytes>> {
@@ -126,10 +198,17 @@ fn size(response: &Response<Full<Bytes>>) -> u64 {
     response.body().size_hint().exact().unwrap_or_default()
 }
 
-fn route<'a>(shared: &Shared, path: &'a str) -> Result<Route<'a>, Refusal> {
+fn route<'a>(
+    shared: &Shared,
+    headers: &header::HeaderMap,
+    path: &'a str,
+) -> Result<Route<'a>, Refusal> {
     let not_found = || Refusal::new(StatusCode::NOT_FOUND, "there is nothing here");
     if path == METRICS {
         return Ok(Route::Metrics);
+    }
+    if path == ROOT {
+        return Ok(Route::Root(Aggregated::wanted(headers)));
     }
     let rest = path
         .strip_prefix("/apis/")
@@ -171,10 +250,10 @@ where
     );
     let user = user?.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "Unauthorized"))?;
     let path = request.uri().path().to_owned();
-    let route = route(shared, &path)?;
+    let route = route(shared, request.headers(), &path)?;
     let expected = match route {
         Route::Solver(..) => Method::POST,
-        Route::Group | Route::Resources | Route::Metrics => Method::GET,
+        Route::Root(_) | Route::Group | Route::Resources | Route::Metrics => Method::GET,
     };
     if request.method() != expected {
         return Err(Refusal::new(
@@ -190,6 +269,14 @@ where
     }
     authorize(shared, user, &path, &route).await?;
     match route {
+        Route::Root(None) => Ok(json(StatusCode::OK, &groups(shared))),
+        Route::Root(Some(version)) => {
+            let mut response = json(StatusCode::OK, &aggregated(shared, version));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, version.content_type());
+            Ok(response)
+        }
         Route::Group => Ok(json(StatusCode::OK, &group(shared))),
         Route::Resources => Ok(json(StatusCode::OK, &resources(shared))),
         Route::Metrics => metrics(shared),
@@ -365,7 +452,7 @@ async fn authorize(
                 ..ResourceAttributes::default()
             });
         }
-        Route::Group | Route::Resources | Route::Metrics => {
+        Route::Root(_) | Route::Group | Route::Resources | Route::Metrics => {
             spec.non_resource_attributes = Some(NonResourceAttributes {
                 path: Some(path.to_owned()),
                 verb: Some("get".to_owned()),
@@ -422,6 +509,48 @@ async fn review(shared: &Shared, spec: SubjectAccessReviewSpec) -> Result<Decisi
         Some(status) if status.denied == Some(true) => Decision::Denied,
         Some(status) if status.allowed => Decision::Allowed,
         _ => Decision::NoOpinion,
+    })
+}
+
+fn groups(shared: &Shared) -> APIGroupList {
+    APIGroupList {
+        groups: vec![group(shared)],
+    }
+}
+
+/// Everything at once. The API server asks for this first. Its second choice, the resources of the
+/// version, it asks for as a user without groups, whom the default roles do not let in. Without an
+/// answer it takes the group for stale, and then no namespace of the cluster can be deleted.
+fn aggregated(shared: &Shared, version: Aggregated) -> Value {
+    let resources: Vec<_> = shared
+        .solvers
+        .keys()
+        .map(|name| {
+            json!({
+                "resource": name,
+                "responseKind": {
+                    "group": PAYLOAD_GROUP,
+                    "version": VERSION,
+                    "kind": PAYLOAD_KIND,
+                },
+                "scope": "Cluster",
+                "singularResource": PAYLOAD_KIND,
+                "verbs": ["create"],
+            })
+        })
+        .collect();
+    json!({
+        "kind": DISCOVERY_KIND,
+        "apiVersion": format!("{DISCOVERY_GROUP}/{}", version.version()),
+        "metadata": {},
+        "items": [{
+            "metadata": { "name": shared.group.as_str() },
+            "versions": [{
+                "version": VERSION,
+                "resources": resources,
+                "freshness": "Current",
+            }],
+        }],
     })
 }
 

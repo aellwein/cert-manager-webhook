@@ -124,3 +124,8 @@ YAML
   done
   echo "$name: certificate issued and records cleaned up"
 done
+
+# Needs the discovery of every API group, so also of the webhooks.
+kubectl create namespace discovery
+kubectl delete namespace discovery --timeout=120s
+echo "a namespace can be deleted"

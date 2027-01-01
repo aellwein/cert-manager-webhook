@@ -5,7 +5,7 @@
   which is watched. When it changes, open connections are closed.
 - Asks the API server with a `SubjectAccessReview` whether the user may do this, and remembers the answer for
   10 seconds, as the Go library does.
-- Discovery, the challenge requests, `/metrics` and `/healthz`, `/livez`, `/readyz`.
+- Discovery, also aggregated, the challenge requests, `/metrics` and `/healthz`, `/livez`, `/readyz`.
 - Finishes a solver call also if the caller no longer waits.
 - Takes on as much as the Go library: 400 reading and 200 changing requests at a time (`429` beyond that,
   but not for `system:masters`), 1 MiB of headers, and it closes connections after 90 seconds without a

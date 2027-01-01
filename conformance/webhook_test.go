@@ -30,6 +30,7 @@ import (
 	"github.com/cert-manager/cert-manager/pkg/acme/webhook/apis/acme/v1alpha1"
 	"github.com/cert-manager/cert-manager/pkg/issuer/acme/dns/webhook"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/transport"
@@ -277,6 +278,25 @@ func TestWebhook(t *testing.T) {
 		}
 		if len(names) != 1 || names[0] != "log create" {
 			t.Fatalf("got %v", names)
+		}
+	})
+
+	t.Run("aggregated discovery", func(t *testing.T) {
+		discovery, err := discovery.NewDiscoveryClientForConfig(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// There are no resources if the answer is not an aggregated one.
+		_, resources, failed, err := discovery.GroupsAndMaybeResources()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(failed) != 0 {
+			t.Fatalf("stale: %v", failed)
+		}
+		version := resources[schema.GroupVersion{Group: group, Version: "v1alpha1"}]
+		if version == nil || len(version.APIResources) != 1 || version.APIResources[0].Name != "log" {
+			t.Fatalf("got %v", resources)
 		}
 	})
 }

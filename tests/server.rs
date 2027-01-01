@@ -318,6 +318,85 @@ async fn tells_what_it_serves() {
     assert_eq!(get(&resource).await.0, StatusCode::METHOD_NOT_ALLOWED);
 }
 
+/// The API server asks for aggregated discovery first. What it asks for otherwise, it asks for as a
+/// user without groups, who is refused.
+#[tokio::test]
+async fn tells_all_it_serves_at_once() {
+    let server = start().await;
+    let get = async |user: &str, accept: &str| {
+        let answer = server
+            .proxy()
+            .get(format!("{}/apis", server.url))
+            .header("X-Remote-User", user)
+            .header("Accept", accept)
+            .send()
+            .await
+            .unwrap();
+        let content_type = answer.headers()["Content-Type"].to_str().unwrap();
+        let content_type = content_type.to_owned();
+        let status = answer.status();
+        (status, content_type, answer.json::<Value>().await.unwrap())
+    };
+    let aggregated = |version: &str| {
+        format!("application/json;g=apidiscovery.k8s.io;v={version};as=APIGroupDiscoveryList")
+    };
+
+    for version in ["v2", "v2beta1"] {
+        let wanted = aggregated(version);
+        let (status, content_type, body) = get("cert-manager", &wanted).await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(content_type, wanted);
+        assert_eq!(
+            body,
+            json!({
+                "kind": "APIGroupDiscoveryList",
+                "apiVersion": format!("apidiscovery.k8s.io/{version}"),
+                "metadata": {},
+                "items": [{
+                    "metadata": { "name": GROUP },
+                    "versions": [{
+                        "version": "v1alpha1",
+                        "resources": [{
+                            "resource": "test",
+                            "responseKind": {
+                                "group": "webhook.acme.cert-manager.io",
+                                "version": "v1alpha1",
+                                "kind": "ChallengePayload",
+                            },
+                            "scope": "Cluster",
+                            "singularResource": "ChallengePayload",
+                            "verbs": ["create"],
+                        }],
+                        "freshness": "Current",
+                    }],
+                }],
+            })
+        );
+    }
+
+    // The first type that can be answered counts.
+    let (v2, v2beta1) = (aggregated("v2"), aggregated("v2beta1"));
+    for (accept, wanted) in [
+        (format!("{v2},{v2beta1},application/json"), v2.as_str()),
+        (format!("{}, {v2beta1}", aggregated("v3")), v2beta1.as_str()),
+        (format!("application/json, {v2}"), "application/json"),
+        ("*/*".to_owned(), "application/json"),
+        ("text/html".to_owned(), "application/json"),
+    ] {
+        let (status, content_type, body) = get("cert-manager", &accept).await;
+
+        assert_eq!(status, StatusCode::OK, "{accept}");
+        assert_eq!(content_type, wanted, "{accept}");
+        if wanted == "application/json" {
+            assert_eq!(body["kind"], "APIGroupList", "{accept}");
+            assert_eq!(body["groups"][0]["name"], GROUP, "{accept}");
+        }
+    }
+
+    assert_eq!(get("stranger", &v2).await.0, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn lets_in_only_the_front_proxy() {
     let server = start().await;
