@@ -88,7 +88,7 @@ jobs:
   # example webhook. amd64 and arm64 run on a machine of their own kind, the others are
   # cross-compiled and run in emulation.
   platform:
-    name: platform (${{ matrix.arch }})
+    name: platform (${{ matrix.arch }}${{ matrix.toolchain && format(', musl, {0}', matrix.toolchain) || '' }})
     runs-on: ${{ matrix.runner || 'ubuntu-26.04' }}
     timeout-minutes: 30
     name: platform (${{ matrix.arch }}${{ matrix.toolchain && format(', musl, {0}', matrix.toolchain) || '' }})
