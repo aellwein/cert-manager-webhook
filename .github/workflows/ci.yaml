@@ -91,6 +91,7 @@ jobs:
     name: platform (${{ matrix.arch }})
     runs-on: ${{ matrix.runner || 'ubuntu-26.04' }}
     timeout-minutes: 30
+    name: platform (${{ matrix.arch }}${{ matrix.toolchain && format(', musl, {0}', matrix.toolchain) || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -133,6 +134,9 @@ jobs:
       CC_x86_64_unknown_linux_musl: musl-gcc
       CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
+      # Without this the target links dynamically, against the musl of the cross toolchain.
+      - if: ${{ matrix.toolchain }}
+        run: echo 'RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=yes' >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -156,6 +160,10 @@ jobs:
       - if: ${{ always() && matrix.toolchain }}
         run: |
           rustc --version
+          # The first instructions of __clone show whether this musl aligns the stack.
+          bin=$(find "target/$TARGET/debug/deps" -maxdepth 1 -type f -executable -name 'server-*' | head -1)
+          file "$bin"
+          riscv64gc-unknown-linux-musl-objdump -d "$bin" | grep -A4 '<__clone>:' || true
           find "target/$TARGET/debug" -maxdepth 2 -type f -executable -exec sh -c \
             'echo "$1"; readelf -lW "$1" | grep TLS' sh {} \;
       - run: cargo build --locked --release --example log --target "$TARGET"
