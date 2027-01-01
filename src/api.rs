@@ -49,6 +49,8 @@ const ROOT: &str = "/apis";
 /// The API group and the kind of aggregated discovery.
 const DISCOVERY_GROUP: &str = "apidiscovery.k8s.io";
 const DISCOVERY_KIND: &str = "APIGroupDiscoveryList";
+/// Where the API server looks for the schemas of the group.
+const OPENAPI: &str = "/openapi/v2";
 /// Where the metrics are.
 const METRICS: &str = "/metrics";
 /// The group that may do everything.
@@ -75,6 +77,7 @@ enum Route<'a> {
     Root(Option<Aggregated>),
     Group,
     Resources,
+    OpenApi,
     Metrics,
     Solver(&'a str, Arc<dyn Erased>),
 }
@@ -207,6 +210,9 @@ fn route<'a>(
     if path == METRICS {
         return Ok(Route::Metrics);
     }
+    if path == OPENAPI {
+        return Ok(Route::OpenApi);
+    }
     if path == ROOT {
         return Ok(Route::Root(Aggregated::wanted(headers)));
     }
@@ -248,12 +254,16 @@ where
         },
         started.elapsed(),
     );
-    let user = user?.ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "Unauthorized"))?;
+    let user = user?
+        .ok_or_else(|| Refusal::new(StatusCode::UNAUTHORIZED, "Unauthorized"))?
+        .with_authenticated_group();
     let path = request.uri().path().to_owned();
     let route = route(shared, request.headers(), &path)?;
     let expected = match route {
         Route::Solver(..) => Method::POST,
-        Route::Root(_) | Route::Group | Route::Resources | Route::Metrics => Method::GET,
+        Route::Root(_) | Route::Group | Route::Resources | Route::OpenApi | Route::Metrics => {
+            Method::GET
+        }
     };
     if request.method() != expected {
         return Err(Refusal::new(
@@ -279,6 +289,7 @@ where
         }
         Route::Group => Ok(json(StatusCode::OK, &group(shared))),
         Route::Resources => Ok(json(StatusCode::OK, &resources(shared))),
+        Route::OpenApi => Ok(json(StatusCode::OK, &openapi())),
         Route::Metrics => metrics(shared),
         Route::Solver(name, solver) => {
             let started = Instant::now();
@@ -452,7 +463,7 @@ async fn authorize(
                 ..ResourceAttributes::default()
             });
         }
-        Route::Root(_) | Route::Group | Route::Resources | Route::Metrics => {
+        Route::Root(_) | Route::Group | Route::Resources | Route::OpenApi | Route::Metrics => {
             spec.non_resource_attributes = Some(NonResourceAttributes {
                 path: Some(path.to_owned()),
                 verb: Some("get".to_owned()),
@@ -512,15 +523,25 @@ async fn review(shared: &Shared, spec: SubjectAccessReviewSpec) -> Result<Decisi
     })
 }
 
+/// A document that describes nothing. Without one the API server reports an error for the group
+/// and asks again and again. It needs `paths`, even empty.
+fn openapi() -> Value {
+    json!({
+        "swagger": "2.0",
+        "info": { "title": "cert-manager-webhook", "version": env!("CARGO_PKG_VERSION") },
+        "paths": {},
+    })
+}
+
 fn groups(shared: &Shared) -> APIGroupList {
     APIGroupList {
         groups: vec![group(shared)],
     }
 }
 
-/// Everything at once. The API server asks for this first. Its second choice, the resources of the
-/// version, it asks for as a user without groups, whom the default roles do not let in. Without an
-/// answer it takes the group for stale, and then no namespace of the cluster can be deleted.
+/// Everything at once. The API server asks for this first, and for the resources of the version if
+/// there is no such answer. Without either it takes the group for stale, and then no namespace of
+/// the cluster can be deleted.
 fn aggregated(shared: &Shared, version: Aggregated) -> Value {
     let resources: Vec<_> = shared
         .solvers

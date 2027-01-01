@@ -54,6 +54,24 @@ pub(crate) struct User {
     pub(crate) extra: BTreeMap<String, Vec<String>>,
 }
 
+/// The groups that say whether a user was authenticated.
+const AUTHENTICATED: &str = "system:authenticated";
+const UNAUTHENTICATED: &str = "system:unauthenticated";
+const ANONYMOUS: &str = "system:anonymous";
+
+impl User {
+    /// Adds the group of all authenticated users, as the Go library does. The API server asks for
+    /// some things in its own name without any group, and the default roles let only members of
+    /// this group see discovery and `/openapi`.
+    pub(crate) fn with_authenticated_group(mut self) -> Self {
+        let told = |group: &String| group == AUTHENTICATED || group == UNAUTHENTICATED;
+        if self.name != ANONYMOUS && !self.groups.iter().any(told) {
+            self.groups.push(AUTHENTICATED.to_owned());
+        }
+        self
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FrontProxy {
     pub(crate) roots: RootCertStore,
@@ -216,6 +234,25 @@ mod tests {
         assert_eq!(user.name, "a-user");
         assert_eq!(user.groups, ["one", "two"]);
         assert_eq!(user.extra["a/b"], ["c"]);
+    }
+
+    #[test]
+    fn adds_the_group_of_the_authenticated_where_it_belongs() {
+        let groups = |name: &str, groups: &[&str]| {
+            User {
+                name: name.to_owned(),
+                groups: groups.iter().map(|&group| group.to_owned()).collect(),
+                ..User::default()
+            }
+            .with_authenticated_group()
+            .groups
+        };
+
+        assert_eq!(groups("system:aggregator", &[]), [AUTHENTICATED]);
+        assert_eq!(groups("a-user", &["one"]), ["one", AUTHENTICATED]);
+        assert_eq!(groups("a-user", &[AUTHENTICATED]), [AUTHENTICATED]);
+        assert_eq!(groups("a-user", &[UNAUTHENTICATED]), [UNAUTHENTICATED]);
+        assert!(groups(ANONYMOUS, &[]).is_empty());
     }
 
     #[test]

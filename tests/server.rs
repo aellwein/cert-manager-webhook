@@ -311,15 +311,19 @@ async fn tells_what_it_serves() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("\"APIGroup\""), "{body}");
 
-    for path in ["/openapi/v2", "/apis/other.example.com/v1alpha1", "/"] {
+    let (status, body) = get("/openapi/v2").await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["paths"], json!({}));
+
+    for path in ["/openapi/v3", "/apis/other.example.com/v1alpha1", "/"] {
         assert_eq!(get(path).await.0, StatusCode::NOT_FOUND, "{path}");
     }
     let resource = format!("/apis/{GROUP}/v1alpha1/test");
     assert_eq!(get(&resource).await.0, StatusCode::METHOD_NOT_ALLOWED);
 }
 
-/// The API server asks for aggregated discovery first. What it asks for otherwise, it asks for as a
-/// user without groups, who is refused.
+/// The API server asks for aggregated discovery first.
 #[tokio::test]
 async fn tells_all_it_serves_at_once() {
     let server = start().await;
