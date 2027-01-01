@@ -1,5 +1,5 @@
 // cert-manager-webhook, a library for cert-manager DNS01 webhook solvers
-// Copyright (c) 2026, Alexander Ellwein
+// Copyright (c) 2026-2027, Alexander Ellwein
 // SPDX-License-Identifier: Apache-2.0
 
 // Package conformance calls the example webhook of the library as cert-manager does, with a fake
