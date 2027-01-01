@@ -5,6 +5,8 @@
   which is watched. When it changes, open connections are closed.
 - Asks the API server with a `SubjectAccessReview` whether the user may do this, and remembers the answer for
   10 seconds, as the Go library does.
+- Every authenticated user is also in the group `system:authenticated`, as with the Go library.
+- An empty `/openapi/v2`, so that the API server does not keep asking for one.
 - Discovery, also aggregated, the challenge requests, `/metrics` and `/healthz`, `/livez`, `/readyz`.
 - Finishes a solver call also if the caller no longer waits.
 - Takes on as much as the Go library: 400 reading and 200 changing requests at a time (`429` beyond that,

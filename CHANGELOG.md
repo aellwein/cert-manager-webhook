@@ -3,6 +3,15 @@
 This file lists what changes between releases. The versions follow [SemVer](https://semver.org/) for the
 public API of the crate, and for what a webhook built with it does with its arguments.
 
+## Unreleased
+
+### Fixed
+
+- Every authenticated user is in the group `system:authenticated`, as with the Go library. Without it, what the
+  API server asks in its own name was refused.
+- `/openapi/v2` is answered, with a document that describes nothing. Without it, the API server logged an error
+  for the group of the webhook and kept asking.
+
 ## 0.1.1 - 2027-01-01
 
 ### Fixed
